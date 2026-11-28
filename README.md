@@ -151,7 +151,6 @@ deploy/            # systemd 유닛, 컨테이너 실행 래퍼, 설치 스크�
 tests/             # 단위·통합 테스트
 tools/             # verify.py 통합 검사
 docs/              # 증권사 API 정리
-legacy/            # 이전 세대 코드(참고용, 린트 대상에서 제외)
 ```
 
 ## 🚀 시작하기
