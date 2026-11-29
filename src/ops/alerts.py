@@ -24,6 +24,7 @@ from src.core.time import KRX_TZ
 __all__ = [
     "AlertMessage",
     "AlertSender",
+    "DiscordRouterSender",
     "DispatchOutcome",
     "GmailSender",
     "collect_secret_values",
@@ -99,8 +100,103 @@ class GmailSender:
                 raise smtplib.SMTPRecipientsRefused(refused)
 
 
+def _read_optional_secret(name: str, environ: Mapping[str, str] | None) -> str:
+    if environ is not None:
+        return environ.get(name, "").strip()
+    try:
+        return read_secret(name, default="").strip()
+    except Exception:
+        return ""
+
+
+def _parse_kse_body(body: str) -> tuple[str, str, str]:
+    situation = ""
+    auto_action = "없음"
+    next_step = "서버 로그를 확인하세요."
+    for raw in body.splitlines():
+        line = raw.strip()
+        if line.startswith("무슨 일:"):
+            situation = line.partition(":")[2].strip()
+        elif line.startswith("자동 조치:"):
+            auto_action = line.partition(":")[2].strip()
+        elif line.startswith("지금 할 일:"):
+            next_step = line.partition(":")[2].strip()
+    return situation or body.strip(), auto_action, next_step
+
+
+def _strip_subject_tag(subject: str) -> str:
+    for tag in _SUBJECT_TAGS:
+        if subject.startswith(tag):
+            return subject[len(tag) :].strip()
+    return subject.strip()
+
+
+@dataclass(frozen=True, slots=True)
+class DiscordRouterSender:
+    """Discord-primary + Gmail P0-only sender backed by ``host_alert_contract``."""
+
+    critical_url: str = field(default="", repr=False)
+    ops_url: str = field(default="", repr=False)
+    api_url: str = field(default="", repr=False)
+    gmail_user: str = field(default="", repr=False)
+    gmail_app_password: str = field(default="", repr=False)
+    gmail_to: str = field(default="", repr=False)
+
+    def send(self, subject: str, body: str) -> None:
+        self.send_message(subject, body, key="", fallback_due=False)
+
+    def send_message(self, subject: str, body: str, *, key: str = "", fallback_due: bool = False) -> None:
+        from src.ops.host_alert_contract import (
+            AlertCard,
+            DiscordConfig,
+            GmailConfig,
+            classify_tier,
+            dispatch_alert,
+        )
+
+        parts = key.split("|")
+        prefix = parts[0] if len(parts) >= 2 else ""
+        kind = parts[1] if len(parts) >= 2 else ""
+        resolved = prefix == "resolved" or subject.startswith("[해결]")
+        api_notice = prefix == "credential_notice" or kind == "credential_expiry" or subject.startswith("[알림]")
+        ops_only = kind == "backup_stale"
+
+        tier = classify_tier("kse", kind, resolved=resolved, api_notice=api_notice, ops_only=ops_only)
+        situation, auto_action, next_step = _parse_kse_body(body)
+        card = AlertCard(
+            project="kse",
+            summary=_strip_subject_tag(subject),
+            tier=tier,
+            situation=situation,
+            auto_action=auto_action,
+            operator_action=next_step,
+            occurred_at=datetime.now(KRX_TZ),
+            resolved=resolved,
+        )
+        ops = self.ops_url or self.critical_url
+        api = self.api_url or ops
+        res = dispatch_alert(
+            card,
+            discord=DiscordConfig(critical_url=self.critical_url, ops_url=ops, api_url=api),
+            gmail=GmailConfig(user=self.gmail_user, app_password=self.gmail_app_password, to_addr=self.gmail_to),
+            discord_fallback_due=fallback_due,
+        )
+        if not res.any_delivered:
+            raise OSError(f"kse alert delivery failed discord={res.discord.error_code} gmail={res.gmail.error_code}")
+
+
 def sender_from_env(environ: Mapping[str, str] | None = None) -> AlertSender | None:
-    """Gmail sender from alert env vars; None when any is blank."""
+    """Discord-primary router when Discord webhooks are set, else Gmail sender; None when unconfigured."""
+    critical = _read_optional_secret("ALERT_DISCORD_WEBHOOK_CRITICAL", environ) or _read_optional_secret(
+        "QUANTOPS_SERVER_DISCORD_WEBHOOK_CRITICAL", environ
+    )
+    ops = _read_optional_secret("ALERT_DISCORD_WEBHOOK_OPS", environ) or _read_optional_secret(
+        "QUANTOPS_SERVER_DISCORD_WEBHOOK_OPS", environ
+    )
+    api = _read_optional_secret("ALERT_DISCORD_WEBHOOK_API", environ) or _read_optional_secret(
+        "QUANTOPS_SERVER_DISCORD_WEBHOOK_API", environ
+    )
+
     if environ is None:
         try:
             user = read_secret("ALERT_GMAIL_USER", default="")
@@ -108,11 +204,21 @@ def sender_from_env(environ: Mapping[str, str] | None = None) -> AlertSender | N
             to_addr = read_secret("ALERT_GMAIL_TO", default="")
         except Exception as exc:
             _LOG.warning("[SYS] alert sender unavailable error=%s", type(exc).__name__)
-            return None
+            user, password, to_addr = "", "", ""
     else:
         user = environ.get("ALERT_GMAIL_USER", "")
         password = environ.get("ALERT_GMAIL_APP_PASSWORD", "")
         to_addr = environ.get("ALERT_GMAIL_TO", "")
+
+    if critical or ops or api:
+        return DiscordRouterSender(
+            critical_url=critical,
+            ops_url=ops,
+            api_url=api,
+            gmail_user=user,
+            gmail_app_password=password,
+            gmail_to=to_addr,
+        )
     if not user.strip() or not password.strip() or not to_addr.strip():
         return None
     return GmailSender(user=user, app_password=password, to_addr=to_addr)
@@ -127,7 +233,7 @@ def collect_secret_values(environ: Mapping[str, str]) -> frozenset[str]:
         if len(value) < 6:
             continue
         upper = name.upper()
-        if upper == "ECOS_API" or upper.endswith(("KEY", "SECRET", "PASSWORD", "TOKEN")):
+        if upper == "ECOS_API" or "WEBHOOK" in upper or upper.endswith(("KEY", "SECRET", "PASSWORD", "TOKEN")):
             found.add(value)
     return frozenset(found)
 
@@ -283,7 +389,10 @@ def dispatch(
     delivered = False
     for attempt in range(1, 3):
         try:
-            sender.send(subject, body)
+            if isinstance(sender, DiscordRouterSender):
+                sender.send_message(subject, body, key=key, fallback_due=False)
+            else:
+                sender.send(subject, body)
             delivered = True
             break
         except (smtplib.SMTPException, OSError, TimeoutError) as exc:
@@ -354,7 +463,17 @@ def drain_outbox(
             _LOG.info("[SYS] alert outcome=SUPPRESSED source=outbox")
             continue
         try:
-            sender.send(subject, body)
+            if isinstance(sender, DiscordRouterSender):
+                fallback_due = False
+                try:
+                    enqueued_at = datetime.fromisoformat(str(payload["enqueued_at"]))
+                    aware_enq = enqueued_at if enqueued_at.tzinfo is not None else enqueued_at.replace(tzinfo=KRX_TZ)
+                    fallback_due = (moment - aware_enq).total_seconds() >= 900.0
+                except ValueError:
+                    fallback_due = False
+                sender.send_message(subject, body, key=key, fallback_due=fallback_due)
+            else:
+                sender.send(subject, body)
         except (smtplib.SMTPException, OSError, TimeoutError) as exc:
             code = getattr(exc, "smtp_code", None)
             _LOG.log(
