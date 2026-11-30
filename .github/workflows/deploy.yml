@@ -29,13 +29,17 @@ jobs:
         id: classify
         env:
           EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           runtime=true
           if [ "$EVENT" = "push" ]; then
             set +e
-            bash .github/scripts/runtime_changed.sh "$BEFORE" "$GITHUB_SHA"
+            # Diff against the last commit that actually deployed, not the previous push: a runtime commit
+            # whose own run failed must still ship with the next push (empty base -> exit 2 -> runtime).
+            base="$(bash .github/scripts/last_deployed_sha.sh "$GITHUB_REPOSITORY")"
+            echo "last deployed: ${base:-unknown}"
+            bash .github/scripts/runtime_changed.sh "$base" "$GITHUB_SHA"
             rc=$?
             set -e
             if [ "$rc" -eq 1 ]; then runtime=false; fi
