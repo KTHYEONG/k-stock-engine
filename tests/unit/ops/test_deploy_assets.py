@@ -36,6 +36,7 @@ UNIT_JOBS = {
     "kse-daily-audit.service": "daily-audit",
     "kse-morning.service": "morning",
     "kse-morning-late.service": "morning-late",
+    "kse-prebuild.service": "prebuild",
     "kse-preseal.service": "preseal",
     "kse-weekly-report.service": "weekly-report",
 }
@@ -171,6 +172,7 @@ def test_effective_command_equivalent_to_legacy() -> None:
         assert len(json.loads(FIXTURE.read_text(encoding="utf-8"))) == 8
         assert set(UNIT_JOBS) - set(json.loads(FIXTURE.read_text(encoding="utf-8"))) == {
         "kse-morning-late.service", "kse-alert-drain.service", "kse-preseal.service", "kse-backup-gc.service",
+        "kse-prebuild.service",
     }
         for unit in UNIT_JOBS:
             if unit not in json.loads(FIXTURE.read_text(encoding="utf-8")):
@@ -279,7 +281,7 @@ def test_swap_equals_memory_for_every_job() -> None:
 
 def test_units_carry_no_docker_flags() -> None:
     units = sorted(SYSTEMD.glob("kse-*.service"))
-    assert len(units) == 12
+    assert len(units) == 13
     for path in units:
         text = path.read_text(encoding="utf-8")
         assert "docker run" not in text, path.name
@@ -421,7 +423,7 @@ def test_installer_atomically_installs_wrapper_and_discovers_timers(tmp_path: Pa
             "import json, os, pathlib, sys\n"
             "home = pathlib.Path(os.environ['HOME'])\n"
             "assert (home / '.local/lib/kse/kse-run').stat().st_mode & 0o111\n"
-            "assert len(list((home / '.config/systemd/user').glob('kse-*.service'))) == 12\n"
+            "assert len(list((home / '.config/systemd/user').glob('kse-*.service'))) == 13\n"
             "with open(os.environ['EVENT_LOG'], 'a') as log:\n"
             "    log.write(json.dumps([pathlib.Path(sys.argv[0]).name, *sys.argv[1:]]) + '\\n')\n",
             encoding="utf-8",
@@ -501,7 +503,7 @@ def test_alert_drain_runs_only_with_queued_mail() -> None:
 
 def test_units_are_safe_by_construction() -> None:
     services = _services()
-    assert len(services) == 11
+    assert len(services) == 12
     with tempfile.TemporaryDirectory() as home:
         prefixes = (home + "/k-stock-engine/data:", home + "/k-stock-engine/logs:",
                     home + "/.cache/kis:", home + "/.cache/dbsec:", home + "/.config/rclone:")
@@ -589,7 +591,7 @@ def _in_window(mark: tuple[int, int], window: tuple[tuple[int, int], tuple[int, 
 
 def test_timers_avoid_sibling_windows() -> None:
     timers = sorted(SYSTEMD.glob("kse-*.timer"))
-    assert len(timers) == 10
+    assert len(timers) == 11
     for path in timers:
         if path.name == "kse-alert-drain.timer":
             # Wildcard-hour drain is exempt: its ExecCondition starts no container while the outbox is empty.
@@ -612,6 +614,21 @@ def test_backup_gc_unit_has_no_flock_and_mounts_host_lock() -> None:
     assert len(lock_mounts) == 1
     # A missing host lock file would be created as a directory by the bind mount, so it is touched first.
     assert "ExecStartPre=/usr/bin/touch %t/quant-gdrive.lock" in text.splitlines()
+
+
+def test_prebuild_timer_finishes_before_preseal() -> None:
+    marks = _calendars(SYSTEMD / "kse-prebuild.timer")
+    assert marks == [(5, 40)]
+    timeout = re.search(r"^TimeoutStartSec=(\d+)min$",
+                        (SYSTEMD / "kse-prebuild.service").read_text(encoding="utf-8"), re.MULTILINE)
+    assert timeout is not None
+    start = marks[0][0] * 60 + marks[0][1]
+    end = start + int(timeout.group(1))
+    assert end <= 7 * 60 + 30
+    for hour, minute in DRIVE_SLOTS:
+        assert not start <= hour * 60 + minute < end
+    for (lo_h, lo_m), (hi_h, hi_m) in SIBLING_WINDOWS:
+        assert end <= lo_h * 60 + lo_m or start >= hi_h * 60 + hi_m
 
 
 def test_backup_gc_timer_sunday_1300() -> None:

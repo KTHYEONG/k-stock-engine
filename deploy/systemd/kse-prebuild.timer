@@ -1,0 +1,11 @@
+[Unit]
+Description=KSE pre-seal prebuild (Mon-Fri 05:40 KST)
+
+[Timer]
+OnCalendar=Mon..Fri 05:40:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+Unit=kse-prebuild.service
+
+[Install]
+WantedBy=timers.target

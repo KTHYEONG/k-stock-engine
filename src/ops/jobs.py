@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DBSEC_COLLECT_STEPS",
     "EVENING_COLLECT_STEPS",
+    "EVENING_DEFERRED_BUILD_KINDS",
     "KRX_COLLECT_STEPS",
     "MORNING_LATE_JOB",
     "MORNING_LOCK_RELPATH",
@@ -81,6 +82,10 @@ EVENING_COLLECT_STEPS: Final[frozenset[str]] = frozenset(
         "kis_stock_master",
     }
 )
+EVENING_DEFERRED_BUILD_KINDS: Final[frozenset[str]] = frozenset({
+    "ordinary_universe", "daily_market", "hedge_series", "trend_series", "cash_series",
+    "market_panel", "reference_benchmarks", "market_actions",
+})
 KIS_MASTER_COLLECT_STEPS: Final[frozenset[str]] = frozenset({"kis_stock_master"})
 KRX_COLLECT_STEPS: Final[frozenset[str]] = frozenset(
     {
@@ -102,6 +107,7 @@ _DEADLINE_MINUTE: Final = 55
 _LATE_SEAL_HOUR: Final = 9
 MORNING_LOCK_RELPATH: Final = "ops/locks/morning.lock"
 MORNING_LATE_JOB: Final = "morning_late"
+PREBUILD_JOB: Final = "prebuild"
 
 
 def _events_root(data_root: Path) -> Path:
@@ -196,10 +202,7 @@ def _run_refresh(
     if deferred_build_kinds is not None:
         ctx = replace(ctx, deferred_build_kinds=deferred_build_kinds)
     elif collect_steps == EVENING_COLLECT_STEPS:
-        ctx = replace(ctx, deferred_build_kinds=frozenset({
-            "ordinary_universe", "daily_market", "hedge_series", "trend_series", "cash_series",
-            "market_panel", "reference_benchmarks", "market_actions",
-        }))
+        ctx = replace(ctx, deferred_build_kinds=EVENING_DEFERRED_BUILD_KINDS)
     return refresh_scope(
         ctx, collect=collect, dry_run=False, emit=lambda payload: _LOG.debug("refresh %s", dict(payload)),
         collect_steps=collect_steps,
@@ -557,6 +560,40 @@ def collect_eve(data_root: Path, *, today: date, now: datetime) -> int:
         metrics={"planned": len(planned), "built": len(built), "peak_rss_mb": _peak_rss_mb(),
                  "node_peak_rss_mb": node_peaks, **warm_metrics, **industry, **catchup},
     )
+    return 0
+
+
+def prebuild(data_root: Path, *, today: date, now: datetime) -> int:
+    """Pre-build stale non-KRX nodes for today's seal without collecting; returns the process exit code."""
+    root = Path(data_root)
+    moment = _aware(now)
+    if not trading_day(today):
+        _record(root, PREBUILD_JOB, "SKIPPED", today, moment, reason="non_trading_day")
+        return 0
+    started = time.monotonic()
+    with exclusive_run_lock(root / MORNING_LOCK_RELPATH) as held:
+        if not held:
+            _record(root, PREBUILD_JOB, "DEGRADED", today, moment, reason="morning_lock_held")
+            return 1
+        refused = _guard_headroom(root)
+        if refused is not None:
+            _record(root, PREBUILD_JOB, "DEGRADED", today, moment, reason=str(refused)[:300],
+                    metrics={"guard": "headroom", "available_mb": refused.available_mb,
+                             "free_disk_gb": refused.free_disk_gb})
+            return 1
+        try:
+            report = _run_refresh(root, decision_time=moment, collect=False, collect_steps=frozenset(),
+                                  deferred_build_kinds=EVENING_DEFERRED_BUILD_KINDS)
+        except Exception as exc:
+            _log_job_failure(PREBUILD_JOB, exc)
+            _record(root, PREBUILD_JOB, "DEGRADED", today, moment, reason=type(exc).__name__)
+            return 1
+        planned = list(getattr(report, "planned", ()))
+        built = list(getattr(report, "built", ()))
+        _record(root, PREBUILD_JOB, "OK", today, moment,
+                metrics={"planned": planned, "built": len(built), "peak_rss_mb": _peak_rss_mb(),
+                         "node_peak_rss_mb": _node_peak_metrics(report),
+                         "elapsed_s": time.monotonic() - started})
     return 0
 
 
@@ -1565,6 +1602,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     sub.add_parser("collect-dbsec")
     sub.add_parser("morning")
     sub.add_parser("morning-late")
+    sub.add_parser("prebuild")
     sub.add_parser("preseal")
     prune = sub.add_parser("backup")
     prune.add_argument("--no-lock", action="store_true")
@@ -1598,6 +1636,8 @@ def main(argv: list[str] | None = None) -> int:
         return morning(data_root, today=today, now=lambda: datetime.now(KRX_TZ), sleep=time.sleep)
     if args.command == "morning-late":
         return morning_late(data_root, today=today, now=lambda: datetime.now(KRX_TZ))
+    if args.command == "prebuild":
+        return prebuild(data_root, today=today, now=moment)
     if args.command == "backup":
         return backup(data_root, now=moment, no_lock=args.no_lock)
     if args.command == "backup-gc":

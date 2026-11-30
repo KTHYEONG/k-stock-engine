@@ -1,0 +1,11 @@
+[Unit]
+Description=KSE pre-seal prebuild (stale non-KRX nodes before the morning seal, no collection)
+OnFailure=kse-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/k-stock-engine
+Environment=TZ=Asia/Seoul
+TimeoutStartSec=100min
+ExecStart=%h/.local/lib/kse/kse-run prebuild
+ExecStopPost=-/usr/bin/docker rm -f kse-prebuild

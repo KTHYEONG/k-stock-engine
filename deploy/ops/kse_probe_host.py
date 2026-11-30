@@ -62,6 +62,7 @@ F["events"] = ev
 units = [
     "morning",
     "morning-late",
+    "prebuild",
     "auction-open",
     "collect-eve",
     "collect-dbsec",
