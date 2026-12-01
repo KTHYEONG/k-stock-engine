@@ -293,6 +293,7 @@ def _pack_loose(
                 continue
             if (root / PACK_DIR_NAME / kind).is_symlink():
                 raise PITDataError(f"Bronze kind pack directory must not be a symlink: {kind}")
+            active: tuple[str, Path] | None = None
             for file_path in _kind_files(root, kind_dir, kind, selected):
                 if not file_path.is_file():
                     continue
@@ -330,7 +331,9 @@ def _pack_loose(
                 blob = bytes(_CODEC.compress(raw))
                 if len(blob) > _PACK_CAP_BYTES:
                     raise PITDataError(f"Bronze member exceeds pack capacity: {rel_path}")
-                pack_rel, pack_path = _current_pack(root, kind, connection)
+                if active is None:
+                    active = _current_pack(root, kind, connection)
+                pack_rel, pack_path = active
                 if pack_path.is_file() and pack_path.stat().st_size + len(blob) > _PACK_CAP_BYTES:
                     existing = sorted((root / PACK_DIR_NAME / kind).glob("pack-*.bin"))
                     indexes = []
@@ -363,6 +366,7 @@ def _pack_loose(
                     (rel_path, pack_rel, offset, len(blob), len(raw), digest),
                 )
                 connection.execute("COMMIT")
+                active = (pack_rel, pack_path)
                 packed += 1
                 raw_bytes += len(raw)
                 packed_bytes += len(blob)

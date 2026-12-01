@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -776,3 +777,47 @@ def test_unselected_unreadable_files_are_never_read(tmp_path: Path) -> None:
     assert report.packed == 1
     assert hidden.exists()
     assert not chosen.exists()
+
+
+def test_active_pack_resolved_once_per_kind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.data.payload_store as store_module
+
+    root = _bronze(tmp_path)
+    written: list[tuple[Path, bytes]] = []
+    for idx in range(5):
+        body = f"daily-{idx}".encode() * 20
+        written.append((_loose(root, "daily_market", f"d-{idx}.json", body), body))
+    for idx in range(3):
+        body = f"industry-{idx}".encode() * 20
+        written.append((_loose(root, "industry", f"i-{idx}.json", body), body))
+    original = store_module._current_pack
+    calls: list[str] = []
+
+    def spy(bronze_root: Path, kind: str, connection: object) -> tuple[str, Path]:
+        calls.append(kind)
+        return original(bronze_root, kind, connection)
+
+    monkeypatch.setattr(store_module, "_current_pack", spy)
+    report = pack_loose(root, kinds=["daily_market", "industry"], offsite_paths=None, remove=True)
+    assert len(calls) == 2
+    assert report.packed == 8
+    for path, body in written:
+        assert read_payload(path) == body
+
+
+def test_rotation_carries_across_files_with_cached_pack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.data.payload_store as store_module
+
+    root = _bronze(tmp_path)
+    bodies = [(f"blob-{idx}.bin", os.urandom(200)) for idx in range(6)]
+    paths = {name: _loose(root, "daily_market", name, body) for name, body in bodies}
+    monkeypatch.setattr(store_module, "_PACK_CAP_BYTES", 512)
+    report = pack_loose(root, kinds=["daily_market"], offsite_paths=None, remove=True)
+    assert report.packed == 6
+    packs = sorted((root / PACK_DIR_NAME / "daily_market").glob("pack-*.bin"))
+    assert len(packs) >= 2
+    assert all(item.stat().st_size <= 512 for item in packs)
+    for name, body in bodies:
+        assert read_payload(paths[name]) == body
