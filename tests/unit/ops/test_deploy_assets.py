@@ -943,3 +943,43 @@ def test_probe_sources_parse_and_host_part_is_stdlib_only() -> None:
     host_text = PROBE_HOST.read_text(encoding="utf-8")
     assert "polars" not in host_text
     assert "pyarrow" not in host_text
+
+
+def _a1_verdict():
+    # kse_probe.py reads its facts tarball at import, so the pure verdict is extracted from the AST.
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"), filename=str(PROBE))
+    fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "a1_verdict")
+    namespace: dict[str, object] = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(PROBE), "exec"), namespace)  # noqa: S102
+    return namespace["a1_verdict"]
+
+
+def test_a1_open_issue_is_warn() -> None:
+    verdict = _a1_verdict()
+    assert verdict(True, ["morning", "decision"], {"bronze_loose"}, 0, 0, 0) == "WARN"
+
+
+def test_a1_stale_is_fail() -> None:
+    verdict = _a1_verdict()
+    assert verdict(False, [], {"bronze_loose"}, 0, 0, 0) == "FAIL"
+    assert verdict(False, ["bronze_loose"], {"bronze_loose"}, 0, 0, 0) == "FAIL"
+
+
+def test_a1_critical_or_undelivered_is_fail() -> None:
+    verdict = _a1_verdict()
+    assert verdict(True, [], {"bronze_loose"}, 1, 0, 0) == "FAIL"
+    assert verdict(True, [], {"bronze_loose"}, 0, 1, 0) == "FAIL"
+    assert verdict(True, ["morning"], {"bronze_loose"}, 0, 0, 2) == "FAIL"
+
+
+def test_a1_known_only_is_pass() -> None:
+    verdict = _a1_verdict()
+    assert verdict(True, ["bronze_loose"], {"bronze_loose"}, 0, 0, 0) == "PASS"
+    assert verdict(True, [], {"bronze_loose"}, 0, 0, 0) == "PASS"
+
+
+def test_a1_wiring_uses_verdict_in_both_branches() -> None:
+    text = PROBE.read_text(encoding="utf-8")
+    assert text.count('"A1",\n            a1_verdict(') == 1
+    assert text.count('"A1",\n        a1_verdict(') == 1
+    assert "critical=criticals" in text

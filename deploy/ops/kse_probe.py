@@ -29,6 +29,18 @@ FACTS = os.environ.get("KSE_PROBE_FACTS", "/host/facts.tar")
 LINES = []
 
 
+def a1_verdict(fresh: bool, issues: list[str], known: set[str], criticals: int, undelivered: int, outbox: int) -> str:
+    if not fresh or criticals > 0 or undelivered > 0 or outbox > 0:
+        return "FAIL"
+    if not issues or set(issues) <= known:
+        return "PASS"
+    return "WARN"
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) else 0
+
+
 def out(cid: str, status: str, **kv: Any) -> None:
     LINES.append(f"{cid} {status} " + " ".join(f"{k}={v}" for k, v in kv.items()))
 
@@ -731,6 +743,9 @@ hb = F["heartbeat"] or {}
 fin = dt.datetime.fromisoformat(hb["finished_at"]) if hb.get("finished_at") else None
 known = {"bronze_loose"}
 issues = [i["key"] for i in hb.get("open_issues", [])]
+criticals = len(hb.get("critical_incidents") or [])
+undelivered = _count(hb.get("undelivered_alerts"))
+outbox = _count(F["outbox"])
 if WIN == "EOD":
     if NOW.time() < dt.time(21, 42):
         out("A1", "UNKNOWN", reason="before_21:42")
@@ -738,11 +753,12 @@ if WIN == "EOD":
         fresh = hb.get("snapshot_date") == str(D) and fin is not None and fin.time() >= dt.time(21, 40)
         out(
             "A1",
-            "FAIL" if not fresh else ("PASS" if not issues else ("WARN" if set(issues) <= known else "FAIL")),
+            a1_verdict(fresh, issues, known, criticals, undelivered, outbox),
             snapshot=hb.get("snapshot_date"),
             finished=str(hb.get("finished_at"))[11:19],
             severity=hb.get("severity"),
             issues=issues or "-",
+            critical=criticals,
             undelivered=hb.get("undelivered_alerts"),
             outbox=F["outbox"],
         )
@@ -750,11 +766,12 @@ else:
     age = round((NOW - fin).total_seconds() / 3600, 1) if fin else None
     out(
         "A1",
-        "FAIL" if age is None or age > 26 else ("PASS" if not issues else ("WARN" if set(issues) <= known else "FAIL")),
+        a1_verdict(age is not None and age <= 26, issues, known, criticals, undelivered, outbox),
         snapshot=hb.get("snapshot_date"),
         age_h=age,
         severity=hb.get("severity"),
         issues=issues or "-",
+        critical=criticals,
         undelivered=hb.get("undelivered_alerts"),
         outbox=F["outbox"],
     )
