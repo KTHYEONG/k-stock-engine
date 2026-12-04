@@ -223,8 +223,8 @@ def _data_session_present(data_root: Path, session: date) -> bool:
     return False
 
 
-def _silver_lags_bronze(data_root: Path, today: date) -> bool:
-    """True when Silver's ordinary universe ends before the previous session whose KRX Bronze is present; never raises."""
+def _silver_lag_session(data_root: Path, today: date) -> date | None:
+    """The previous session when Silver's ordinary universe ends before it, else None; never raises."""
     from src.data.dataset_registry import DatasetRegistry
     from src.data.datasets import universe_sessions
     from src.data.runtime import resolve_data_runtime
@@ -235,13 +235,10 @@ def _silver_lags_bronze(data_root: Path, today: date) -> bool:
         _, sessions = universe_sessions(runtime.workspace.silver_root, universe_id, allow_legacy=False)
         expected = _previous_session(today)
     except (PITDataError, OSError):
-        return False
+        return None
     if not sessions or sessions[-1] >= expected:
-        return False
-    try:
-        return _data_session_present(data_root, expected)
-    except (PITDataError, OSError):
-        return False
+        return None
+    return expected
 
 
 def _catchup_build(data_root: Path, *, decision_time: datetime) -> None:
@@ -257,17 +254,42 @@ def _catchup_build(data_root: Path, *, decision_time: datetime) -> None:
 
 
 def _run_catchup(data_root: Path, today: date, moment: datetime) -> dict[str, object]:
-    """Pre-collection catch-up build; a failure degrades to the normal collection and is only recorded."""
-    if not _silver_lags_bronze(data_root, today):
+    """Close a Silver lag before evening collection: collect the lagging KRX session once, then rebuild; never raises."""
+    lag = _silver_lag_session(data_root, today)
+    if lag is None:
         return {}
-    lag = _previous_session(today).isoformat()
+    lag_iso = lag.isoformat()
+    metrics: dict[str, object] = {"lag_session": lag_iso}
+    try:
+        if not _data_session_present(data_root, lag):
+            if not _poll_krx_once(data_root, lag, moment):
+                metrics["krx_collect"] = "ABSENT"
+                _LOG.warning("[OPS] stage=catchup_krx status=ABSENT lag_session=%s", lag_iso)
+                return metrics
+            metrics["krx_collect"] = "OK"
+            _LOG.info("[OPS] stage=catchup_krx status=OK lag_session=%s", lag_iso)
+    except Exception as exc:
+        metrics["krx_collect_error"] = type(exc).__name__
+        _LOG.warning("[OPS] stage=catchup_krx status=FAILED lag_session=%s error=%s", lag_iso, type(exc).__name__)
+        return metrics
     try:
         _catchup_build(data_root, decision_time=moment)
     except Exception as exc:
-        _LOG.warning("[OPS] stage=catchup_build status=FAILED lag_session=%s error=%s", lag, type(exc).__name__)
-        return {"lag_session": lag, "catchup_build_error": type(exc).__name__}
-    _LOG.info("[OPS] stage=catchup_build status=OK lag_session=%s", lag)
-    return {"lag_session": lag, "catchup_build": "OK"}
+        _LOG.warning("[OPS] stage=catchup_build status=FAILED lag_session=%s error=%s", lag_iso, type(exc).__name__)
+        return {**metrics, "catchup_build_error": type(exc).__name__}
+    _LOG.info("[OPS] stage=catchup_build status=OK lag_session=%s", lag_iso)
+    return {**metrics, "catchup_build": "OK"}
+
+
+def _catchup_unresolved(catchup: Mapping[str, object]) -> str | None:
+    """The DEGRADED reason when a detected Silver lag was not closed, else None."""
+    if not catchup or catchup.get("catchup_build") == "OK":
+        return None
+    if "krx_collect_error" in catchup:
+        return f"catchup_unresolved:{catchup['krx_collect_error']}"
+    if catchup.get("krx_collect", "OK") != "OK":
+        return f"catchup_unresolved:{catchup['krx_collect']}"
+    return f"catchup_unresolved:{catchup.get('catchup_build_error', 'unknown')}"
 
 
 def _poll_krx_once(data_root: Path, session: date, decision_time: datetime) -> bool:
@@ -538,6 +560,14 @@ def collect_eve(data_root: Path, *, today: date, now: datetime) -> int:
     except Exception as exc:
         warm_metrics = {"flag_cache_error": type(exc).__name__}
         warm_error = type(exc).__name__
+    unresolved = _catchup_unresolved(catchup)
+    if unresolved is not None:
+        _record(
+            root, "collect_eve", "DEGRADED", today, moment, reason=unresolved[:300],
+            metrics={"planned": len(planned), "built": len(built), "peak_rss_mb": _peak_rss_mb(),
+                      "node_peak_rss_mb": node_peaks, **warm_metrics, **industry, **catchup},
+        )
+        return 1
     if degraded:
         _record(
             root, "collect_eve", "DEGRADED", today, moment,

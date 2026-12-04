@@ -151,7 +151,7 @@ def _capture_records(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]
 
     def _record(root: Path, job: str, outcome: str, run_date: date, moment: datetime, reason: str = "",
                 metrics: dict[str, object] | None = None) -> None:
-        records.append({"job": job, "outcome": outcome, "metrics": dict(metrics or {})})
+        records.append({"job": job, "outcome": outcome, "reason": reason, "metrics": dict(metrics or {})})
 
     monkeypatch.setattr(jobs, "_record", _record)
     return records
@@ -180,15 +180,36 @@ def _lagging_silver(monkeypatch: pytest.MonkeyPatch, *, bronze: bool, last: date
     monkeypatch.setattr(jobs, "_data_session_present", lambda root, session: bronze)
 
 
+def _lag_stubs(
+    monkeypatch: pytest.MonkeyPatch, *, lag: bool = True, bronze: bool = True,
+    poll: bool | BaseException = True,
+) -> list[date]:
+    polls: list[date] = []
+    monkeypatch.setattr(
+        jobs, "_silver_lag_session", lambda root, today: jobs._previous_session(today) if lag else None
+    )
+    monkeypatch.setattr(jobs, "_data_session_present", lambda root, session: bronze)
+
+    def _poll(root: Path, session: date, decision_time: datetime) -> bool:
+        polls.append(session)
+        if isinstance(poll, BaseException):
+            raise poll
+        return poll
+
+    monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
+    return polls
+
+
 def test_catchup_runs_once_before_collection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.data.pipeline_graph import SCOPE_GRAPH
 
     _trading(monkeypatch, True)
     _healthy_guard(monkeypatch)
-    monkeypatch.setattr(jobs, "_silver_lags_bronze", lambda root, today: True)
+    polls = _lag_stubs(monkeypatch, bronze=True)
     calls = _refresh_recorder(monkeypatch)
     records = _capture_records(monkeypatch)
     assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 0
+    assert polls == []
     assert [call["collect"] for call in calls] == [False, True]
     catchup, collection = calls
     assert catchup["collect_steps"] == frozenset()
@@ -198,54 +219,143 @@ def test_catchup_runs_once_before_collection(tmp_path: Path, monkeypatch: pytest
     assert {"hedge_series", "trend_series", "cash_series", "market_panel", "market_actions"} <= deferred
     assert records[-1]["outcome"] == "OK"
     assert records[-1]["metrics"]["catchup_build"] == "OK"
+    assert "krx_collect" not in records[-1]["metrics"]
     assert records[-1]["metrics"]["lag_session"] == jobs._previous_session(DAY).isoformat()
 
 
 def test_catchup_skipped_on_normal_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _trading(monkeypatch, True)
     _healthy_guard(monkeypatch)
-    monkeypatch.setattr(jobs, "_silver_lags_bronze", lambda root, today: False)
+    polls = _lag_stubs(monkeypatch, lag=False, bronze=False)
     calls = _refresh_recorder(monkeypatch)
     records = _capture_records(monkeypatch)
     assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 0
+    assert polls == []
     assert [call["collect"] for call in calls] == [True]
-    assert not any(key.startswith("catchup") or key == "lag_session" for key in records[-1]["metrics"])
+    assert records[-1]["outcome"] == "OK"
+    assert not any(key.startswith(("catchup", "krx_collect")) or key == "lag_session" for key in records[-1]["metrics"])
 
 
-def test_catchup_skipped_without_bronze_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lag_session_detected_without_bronze(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _lagging_silver(monkeypatch, bronze=False, last=date(2026, 10, 1))
-    assert jobs._silver_lags_bronze(tmp_path, DAY) is False
-    _trading(monkeypatch, True)
-    _healthy_guard(monkeypatch)
-    calls = _refresh_recorder(monkeypatch)
-    assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 0
-    assert [call["collect"] for call in calls] == [True]
+    assert jobs._silver_lag_session(tmp_path, DAY) == jobs._previous_session(DAY)
 
 
-def test_lagging_silver_with_bronze_is_detected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _lagging_silver(monkeypatch, bronze=True, last=date(2026, 10, 1))
-    assert jobs._silver_lags_bronze(tmp_path, DAY) is True
+def test_lag_session_none_when_current_or_unreadable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.data.datasets as datasets_module
+
     _lagging_silver(monkeypatch, bronze=True, last=jobs._previous_session(DAY))
-    assert jobs._silver_lags_bronze(tmp_path, DAY) is False
+    assert jobs._silver_lag_session(tmp_path, DAY) is None
     _lagging_silver(monkeypatch, bronze=True, last=date(2026, 10, 1))
+    assert jobs._silver_lag_session(tmp_path, DAY) == jobs._previous_session(DAY)
 
-    def _unreadable(root: Path, session: date) -> bool:
-        raise OSError("receipt catalog unreadable")
+    for error in (OSError("universe catalog unreadable"), PITDataError("bad universe")):
+        def _unreadable(silver_root: Path, universe_id: str, allow_legacy: bool, _error: BaseException = error) -> None:
+            raise _error
 
-    monkeypatch.setattr(jobs, "_data_session_present", _unreadable)
-    assert jobs._silver_lags_bronze(tmp_path, DAY) is False
+        monkeypatch.setattr(datasets_module, "universe_sessions", _unreadable)
+        assert jobs._silver_lag_session(tmp_path, DAY) is None
 
 
-def test_catchup_failure_degrades_not_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_catchup_collects_missing_krx_then_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _trading(monkeypatch, True)
     _healthy_guard(monkeypatch)
-    monkeypatch.setattr(jobs, "_silver_lags_bronze", lambda root, today: True)
-    calls = _refresh_recorder(monkeypatch, fail_catchup=PITDataError("kind mismatch"))
+    polls = _lag_stubs(monkeypatch, bronze=False, poll=True)
+    calls = _refresh_recorder(monkeypatch)
     records = _capture_records(monkeypatch)
     assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 0
+    assert polls == [jobs._previous_session(DAY)]
     assert [call["collect"] for call in calls] == [False, True]
     assert records[-1]["outcome"] == "OK"
+    assert records[-1]["metrics"]["krx_collect"] == "OK"
+    assert records[-1]["metrics"]["catchup_build"] == "OK"
+    assert records[-1]["metrics"]["lag_session"] == jobs._previous_session(DAY).isoformat()
+
+
+def test_catchup_krx_absent_degrades_but_collects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _trading(monkeypatch, True)
+    _healthy_guard(monkeypatch)
+    _lag_stubs(monkeypatch, bronze=False, poll=False)
+    calls = _refresh_recorder(monkeypatch)
+    records = _capture_records(monkeypatch)
+    assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert [call["collect"] for call in calls] == [True]
+    assert records[-1]["outcome"] == "DEGRADED"
+    assert records[-1]["reason"] == "catchup_unresolved:ABSENT"
+    assert records[-1]["metrics"]["krx_collect"] == "ABSENT"
+
+
+def test_catchup_krx_poll_raises_degrades_but_collects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _trading(monkeypatch, True)
+    _healthy_guard(monkeypatch)
+    _lag_stubs(monkeypatch, bronze=False, poll=RuntimeError("provider down"))
+    calls = _refresh_recorder(monkeypatch)
+    records = _capture_records(monkeypatch)
+    assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert [call["collect"] for call in calls] == [True]
+    assert records[-1]["outcome"] == "DEGRADED"
+    assert records[-1]["reason"] == "catchup_unresolved:RuntimeError"
+    assert records[-1]["metrics"]["krx_collect_error"] == "RuntimeError"
+
+
+def test_catchup_build_failure_degrades(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _trading(monkeypatch, True)
+    _healthy_guard(monkeypatch)
+    _lag_stubs(monkeypatch, bronze=True)
+    calls = _refresh_recorder(monkeypatch, fail_catchup=PITDataError("kind mismatch"))
+    records = _capture_records(monkeypatch)
+    assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert [call["collect"] for call in calls] == [False, True]
+    assert records[-1]["outcome"] == "DEGRADED"
+    assert records[-1]["reason"] == "catchup_unresolved:PITDataError"
     assert records[-1]["metrics"]["catchup_build_error"] == "PITDataError"
+
+
+def test_blocked_takes_precedence_over_catchup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _trading(monkeypatch, True)
+    _healthy_guard(monkeypatch)
+    _lag_stubs(monkeypatch, bronze=False, poll=False)
+
+    def _run(root: Path, **kwargs: object) -> SimpleNamespace:
+        blocking = "ls_investor_flow" if kwargs["collect"] else None
+        return SimpleNamespace(blocking_job=blocking, planned=[], built=[], degraded_jobs=())
+
+    monkeypatch.setattr(jobs, "_run_refresh", _run)
+    records = _capture_records(monkeypatch)
+    assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert records[-1]["outcome"] == "DEGRADED"
+    assert records[-1]["reason"].startswith("blocked on ")
+
+
+def test_cascade_regression_2026_12_03(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    today = date(2026, 12, 3)
+    _trading(monkeypatch, True)
+    _healthy_guard(monkeypatch)
+    _lagging_silver(monkeypatch, bronze=False, last=date(2026, 12, 1))
+    present = {"krx_0202": False}
+    monkeypatch.setattr(jobs, "_data_session_present", lambda root, session: present["krx_0202"])
+    order: list[str] = []
+
+    def _poll(root: Path, session: date, decision_time: datetime) -> bool:
+        order.append("poll")
+        present["krx_0202"] = True
+        return True
+
+    def _run(root: Path, **kwargs: object) -> SimpleNamespace:
+        order.append("catchup" if kwargs["collect"] is False else "collect")
+        return SimpleNamespace(blocking_job=None, planned=["a"], built=["a"], degraded_jobs=())
+
+    import src.data.pipeline_graph as pipeline_graph
+
+    monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
+    monkeypatch.setattr(jobs, "_run_refresh", _run)
+    monkeypatch.setattr(pipeline_graph, "build_refresh_context", lambda runtime, **kwargs: None)
+    monkeypatch.setattr(pipeline_graph, "warm_daily_flag_cache", lambda ctx: 0)
+    records = _capture_records(monkeypatch)
+    assert collect_eve(tmp_path, today=today, now=datetime(2026, 12, 3, 18, 30, tzinfo=KRX_TZ)) == 0
+    assert order == ["poll", "catchup", "collect"]
+    assert records[-1]["outcome"] == "OK", records[-1]
+    assert records[-1]["metrics"]["lag_session"] == "2026-12-02"
 
 
 def _morning_stubs(
