@@ -59,6 +59,10 @@ _RATES: dict[tuple[str, str | None], float] = {
     ("dbsec", "quote"): 3.0,
     ("ls", None): 1.0 / 1.05,
     ("kiwoom", WILDCARD_SCOPE): 5.0,
+    # Temporary Kiwoom domestic stock quote/chart throttle (server cap 5.0 -> 3.0 req/s, safety margin 2.8; revert when lifted).
+    ("kiwoom", "ka10079"): 2.8,
+    ("kiwoom", "ka10080"): 2.8,
+    ("kiwoom", "ka90005"): 2.8,
 }
 for _scope, _rate in _TOSS_RATES.items():
     _RATES[("toss", _scope)] = _rate
