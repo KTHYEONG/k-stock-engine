@@ -379,7 +379,8 @@ SOURCE_CONTRACTS: Final[Mapping[str, SourceContract]] = {
             endpoints=frozenset({"kr-chart/day"}),
             envelope=EnvelopeFormat.RAW_ROWS_V1,
             coverage=CoverageShape.KEYED,
-            row_fields=frozenset({"code", "market_div", "Date", "Prpr", "Oprc", "Hprc", "Lprc", "CntgVol"}),
+            # CntgVol is present on series-ETF (J) rows only; index (U) rows have no volume field.
+            row_fields=frozenset({"code", "market_div", "Date", "Prpr", "Oprc", "Hprc", "Lprc"}),
             query_fields=frozenset({"session"}),
         ),
         SourceContract(

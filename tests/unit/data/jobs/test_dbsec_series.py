@@ -40,8 +40,11 @@ def _job():  # type: ignore[no-untyped-def]
     return DbsecSeriesChartJob(policy=load_broker_seal_policy(POLICY_PATH))
 
 
-def _row(day: date, price: float = 100.0) -> dict[str, object]:
-    return {"Date": day.strftime("%Y%m%d"), "Prpr": price, "Oprc": price, "Hprc": price, "Lprc": price, "CntgVol": 10}
+def _row(day: date, price: float = 100.0, market_div: str = "J") -> dict[str, object]:
+    row: dict[str, object] = {"Date": day.strftime("%Y%m%d"), "Prpr": price, "Oprc": price, "Hprc": price, "Lprc": price}
+    if market_div == "J":
+        row["CntgVol"] = 10
+    return row
 
 
 class _SeriesCollector:
@@ -56,7 +59,7 @@ class _SeriesCollector:
         self.calls.append((ticker, start, end, adjusted, market_div))
         if ticker in self._missing:
             return ()
-        rows = [_row(start)]
+        rows = [_row(start, market_div=market_div)]
         if ticker in self._duplicate:
             rows.append(_row(start, price=101.0))
         return tuple(rows)
@@ -103,7 +106,8 @@ def test_fetch_makes_five_single_day_calls_and_one_complete_payload(tmp_path: Pa
     envelope = json.loads(payloads[0].payload)
     assert payloads[0].status is EvidenceStatus.SUCCESS
     assert {row["code"] for row in envelope["rows"]} == {code for code, _ in CODES}
-    assert all({"market_div", "Date", "Prpr", "Oprc", "Hprc", "Lprc", "CntgVol"} <= set(row) for row in envelope["rows"])
+    assert all({"market_div", "Date", "Prpr", "Oprc", "Hprc", "Lprc"} <= set(row) for row in envelope["rows"])
+    assert all(("CntgVol" in row) == (row["market_div"] == "J") for row in envelope["rows"])
 
 
 def test_one_code_without_row_keeps_session_pending(tmp_path: Path) -> None:
@@ -156,3 +160,24 @@ def test_unknown_series_job_name_is_rejected() -> None:
     assert resolve_dbsec_series_job("dbsec_series_chart").name == "dbsec_series_chart"
     with pytest.raises(PITDataError, match="unknown DB series job"):
         resolve_dbsec_series_job("dbsec_missing")
+
+
+def test_etf_row_without_volume_keeps_session_pending_and_logs_reason(tmp_path: Path, caplog) -> None:  # type: ignore[no-untyped-def]
+    import logging
+
+    from src.data.jobs.runner import JobUnit
+
+    class _NoVolume(_SeriesCollector):
+        def fetch_daily_chart(self, ticker, start, end, *, adjusted, market_div="J"):  # type: ignore[no-untyped-def]
+            rows = super().fetch_daily_chart(ticker, start, end, adjusted=adjusted, market_div=market_div)
+            return tuple({k: v for k, v in row.items() if k != "CntgVol"} for row in rows)
+
+    ctx = _ctx(_runtime(tmp_path), collector=_NoVolume(), now=_kst(SESSION, "20:11"))
+    unit = JobUnit(source="dbsec_series_chart", natural_key=SESSION.isoformat(),
+                   payload={"session": SESSION.isoformat()}, max_requests=5)
+
+    with caplog.at_level(logging.WARNING):
+        assert list(_job().fetch(ctx, (unit,))) == []
+    assert "status=incomplete" in caplog.text
+    assert "code=251340" in caplog.text
+    assert "missing=CntgVol" in caplog.text

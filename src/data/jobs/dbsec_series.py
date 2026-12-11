@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Final
@@ -16,9 +17,15 @@ from src.data.scoped_ingestion import ScopedRawPayload
 
 __all__ = ["DBSEC_SERIES_JOBS", "DbsecSeriesChartJob", "resolve_dbsec_series_job"]
 
-_ROW_FIELDS: Final = ("Date", "Prpr", "Oprc", "Hprc", "Lprc", "CntgVol")
+_LOG = logging.getLogger(__name__)
 _INDEX_MARKET_DIV: Final = "U"
 _STOCK_MARKET_DIV: Final = "J"
+# CHARTDAY "U" (index) rows carry no CntgVol (measured 2026-12-11: 3001/2203 rows have Date/Prpr/Oprc/Hprc/Lprc only).
+_PRICE_FIELDS: Final = ("Date", "Prpr", "Oprc", "Hprc", "Lprc")
+_ROW_FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
+    _INDEX_MARKET_DIV: _PRICE_FIELDS,
+    _STOCK_MARKET_DIV: (*_PRICE_FIELDS, "CntgVol"),
+}
 
 
 def _seal_policy() -> BrokerSealPolicy:
@@ -85,12 +92,16 @@ class DbsecSeriesChartJob:
                     )
                     if isinstance(row, Mapping) and str(row.get("Date", "")) == stamp
                 ]
-                if len(matched) != 1 or any(field not in matched[0] for field in _ROW_FIELDS):
+                fields = _ROW_FIELDS[market_div]
+                missing = [field for field in fields if field not in matched[0]] if len(matched) == 1 else []
+                if len(matched) != 1 or missing:
+                    _LOG.warning(
+                        "[DATA] job=%s status=incomplete session=%s code=%s market_div=%s matched_rows=%d missing=%s",
+                        self.name, unit.natural_key, code, market_div, len(matched), ",".join(missing) or "-",
+                    )
                     complete = False
                     break
-                rows.append(
-                    {"code": code, "market_div": market_div, **{field: matched[0][field] for field in _ROW_FIELDS}}
-                )
+                rows.append({"code": code, "market_div": market_div, **{field: matched[0][field] for field in fields}})
             if not complete:
                 continue
             contract = source_contract(self.source)
