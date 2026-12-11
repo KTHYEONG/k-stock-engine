@@ -1925,8 +1925,13 @@ def _stub_reconcile_sources(
 ) -> None:
     import src.data.jobs.dbsec as dbsec_jobs
     from src.data.dataset_registry import DatasetRegistry
-    from src.data.receipt_catalog import ReceiptCatalog
+    from src.data.evidence_sources import KRX_DAILY_MARKET_SOURCE
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
 
+    for silver_iso in silver:
+        entries[(KRX_DAILY_MARKET_SOURCE, silver_iso)] = SimpleNamespace(
+            status=EvidenceStatus.SUCCESS, content_hash=_KRX_RECEIPT_HASH,
+        )
     ordered = sorted({key[1].split(":")[0] for key in entries})
     monkeypatch.setattr(
         dbsec_jobs, "dbsec_final_sessions",
@@ -1941,18 +1946,22 @@ def _stub_reconcile_sources(
     monkeypatch.setattr(jobs, "_silver_session_frame", lambda root, dataset_id, session: silver.get(session.isoformat()))
 
 
+_KRX_RECEIPT_HASH = "krx-receipt-hash"
+
+
 def _reconcile_krx_frame() -> object:
     import polars as pl
 
     return pl.DataFrame(
         [
             {"ticker": ticker, "market": "KOSPI", "open": 100, "high": 110, "low": 90,
-             "close": 105, "volume": 1000, "price_state": "tradable"}
+             "close": 105, "volume": 1000, "price_state": "tradable", "source_hash": _KRX_RECEIPT_HASH}
             for ticker in _RECONCILE_TICKERS
         ],
         schema={
             "ticker": pl.String, "market": pl.String, "open": pl.Int64, "high": pl.Int64,
             "low": pl.Int64, "close": pl.Int64, "volume": pl.Int64, "price_state": pl.String,
+            "source_hash": pl.String,
         },
     )
 
@@ -3199,3 +3208,294 @@ def test_seal_phases_collect_master_before_relay_and_never_raise(
     event = json.loads((tmp_path / "ops/events/2026-10/2026-10-08.jsonl").read_text())
     assert event["outcome"] == "OK"
     assert event["metrics"]["kis_master"]["status"] == "error"
+
+
+class _ReconcileCatalog:
+    def __init__(self, entries: dict[str, dict[str, SimpleNamespace]]) -> None:
+        self._entries = entries
+
+    def latest(self, *, source: str, natural_keys: object) -> dict[str, SimpleNamespace]:
+        table = self._entries.get(source, {})
+        return {key: table[key] for key in natural_keys if key in table}  # type: ignore[attr-defined]
+
+
+def _reconcile_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, krx_hash: str, partition_hash: str,
+) -> SimpleNamespace:
+    import polars as pl
+
+    import src.data.dbsec_reconcile as reconcile_module
+    from src.data.daily_market_silver import _SCHEMA
+    from src.data.evidence_sources import (
+        DBSEC_CLOSING_BAR_SOURCE,
+        DBSEC_DAILY_CHART_SOURCE,
+        DBSEC_TICKER_MASTER_SOURCE,
+        KRX_DAILY_MARKET_SOURCE,
+    )
+
+    iso = DAY.isoformat()
+    payloads: dict[str, bytes] = {}
+
+    def _entry(source: str, key: str, rows: list[dict[str, object]], content_hash: str = "h") -> SimpleNamespace:
+        path = f"/fake/{source}/{key}.json"
+        payloads[path] = json.dumps({"rows": rows}).encode("utf-8")
+        return SimpleNamespace(status=jobs_status("SUCCESS"), content_hash=content_hash, payload_path=Path(path))
+
+    entries: dict[str, dict[str, SimpleNamespace]] = {
+        DBSEC_TICKER_MASTER_SOURCE: {
+            iso: _entry(DBSEC_TICKER_MASTER_SOURCE, iso, [{"Iscd": "000001", "MrktClsName": "KOSPI"}])
+        },
+        DBSEC_DAILY_CHART_SOURCE: {
+            f"{iso}:000001": _entry(
+                DBSEC_DAILY_CHART_SOURCE, f"{iso}:000001",
+                [{"Date": "20261008", "Oprc": "1010", "Hprc": "1100", "Lprc": "990", "Prpr": "1050", "AcmlVol": "500"}],
+            )
+        },
+        DBSEC_CLOSING_BAR_SOURCE: {
+            f"{iso}:000001": _entry(
+                DBSEC_CLOSING_BAR_SOURCE, f"{iso}:000001",
+                [{"Date": "20261008", "Hour": "153000", "Oprc": "1", "Hprc": "1", "Lprc": "1", "Prpr": "1050", "CntgVol": "10"}],
+            )
+        },
+        KRX_DAILY_MARKET_SOURCE: {iso: SimpleNamespace(status=jobs_status("SUCCESS"), content_hash=krx_hash)},
+    }
+    payload_map = payloads
+    monkeypatch.setattr("src.data.payload_store.read_payload", lambda path: payload_map[str(path)])
+    monkeypatch.setattr(reconcile_module, "read_payload", lambda path: payload_map[str(path)])
+    monkeypatch.setattr("src.data.receipt_catalog.ReceiptCatalog", lambda root: _ReconcileCatalog(entries))
+    policy = SimpleNamespace(
+        session_final_time_kst="20:40", lookback_sessions=1, equity_market_names=("KOSPI", "KOSDAQ"),
+        reconcile_min_match_rate=0.9, reconcile_min_coverage=0.9, reconcile_sample_limit=5,
+        reconcile_ready_sessions=1,
+    )
+    monkeypatch.setattr("src.config.load_provider_policy", lambda config: SimpleNamespace(dbsec=policy))
+    monkeypatch.setattr("src.config.load_runtime_config", lambda: None)
+    monkeypatch.setattr("src.data.jobs.dbsec.dbsec_final_sessions", lambda **_: (DAY,))
+
+    class _Registry:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def require(self, kind: str) -> str:
+            return "ds_daily"
+
+    monkeypatch.setattr("src.data.dataset_registry.DatasetRegistry", _Registry)
+    silver_root = tmp_path / "silver"
+    part = silver_root / "ds_daily" / f"session={iso}" / "part.parquet"
+    part.parent.mkdir(parents=True)
+    row = {
+        "session": DAY, "instrument_id": "KRX:000001", "ticker": "000001", "market": "KOSPI",
+        "open": 1010, "high": 1100, "low": 990, "close": 1050, "change": 50, "base_price": 1000,
+        "volume": 500, "trading_value": 2_000_000, "market_cap": 1_050_000, "listed_shares": 1000,
+        "fluc_rate": 5.0, "price_state": "tradable", "invalid_reason": None,
+        "available_at": datetime(2026, 10, 8, 18, 0, tzinfo=KRX_TZ), "source_hash": partition_hash,
+        "policy_version": "krx-daily-market-v1",
+    }
+    pl.DataFrame([row], schema=_SCHEMA).write_parquet(part)
+    return SimpleNamespace(
+        workspace=SimpleNamespace(
+            bronze_root=tmp_path / "bronze", state_root=tmp_path / "state", silver_root=silver_root,
+        )
+    )
+
+
+def jobs_status(name: str) -> object:
+    from src.data.receipt_catalog import EvidenceStatus
+
+    return getattr(EvidenceStatus, name)
+
+
+def test_reconcile_skips_partition_not_from_krx_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    runtime = _reconcile_fixture(tmp_path, monkeypatch, krx_hash="krx-receipt", partition_hash="broker-receipt")
+
+    with caplog.at_level(logging.INFO, logger="src.ops.jobs"):
+        entries, _ = jobs._reconcile_dbsec_sessions(runtime, now=_morning_now())
+
+    assert entries == []
+    assert not (tmp_path / "state" / "dbsec_reconcile" / f"{DAY.isoformat()}.json").exists()
+    assert "reason=non_krx_partition" in caplog.text
+
+
+def test_reconcile_unchanged_for_krx_partition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _reconcile_fixture(tmp_path, monkeypatch, krx_hash="krx-receipt", partition_hash="krx-receipt")
+
+    entries, _ = jobs._reconcile_dbsec_sessions(runtime, now=_morning_now())
+
+    assert [entry["session"] for entry in entries] == [DAY.isoformat()]
+    assert (tmp_path / "state" / "dbsec_reconcile" / f"{DAY.isoformat()}.json").is_file()
+
+
+def test_broker_shadow_failure_keeps_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json as _json
+
+    from src.ops.jobs import collect_dbsec
+
+    _trading(monkeypatch, True)
+
+    def _fake(ctx: object, *, dry_run: bool, emit: object, steps: tuple) -> SimpleNamespace:
+        return _dbsec_ok_report(tuple(name for name, _ in steps))
+
+    def _boom(runtime: object, *, now: datetime) -> dict[str, object]:
+        raise ValueError("shadow boom")
+
+    monkeypatch.setattr("src.data.pipeline_graph.run_collection_jobs", _fake)
+    monkeypatch.setattr(jobs, "_reconcile_dbsec_sessions", lambda runtime, *, now: ([], True))
+    monkeypatch.setattr(jobs, "_broker_shadow", _boom)
+
+    assert collect_dbsec(tmp_path, today=DAY, now=_morning_now()) == 0
+
+    assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_dbsec": "OK"}
+    event = _json.loads((tmp_path / "ops/events/2026-10/2026-10-08.jsonl").read_text())
+    assert event["metrics"]["broker_shadow"] == {"status": "FAILED", "error": "ValueError"}
+    assert event["metrics"]["fallback_ready"] is True
+
+
+@pytest.mark.parametrize("receipt", [None, "failed", "missing_column"])
+def test_krx_partition_sourced_fails_closed(receipt: str | None) -> None:
+    import polars as pl
+
+    from src.data.evidence_sources import KRX_DAILY_MARKET_SOURCE
+    from src.data.receipt_catalog import EvidenceStatus
+
+    entries: dict[str, dict[str, SimpleNamespace]] = {}
+    if receipt == "failed":
+        entries[KRX_DAILY_MARKET_SOURCE] = {DAY.isoformat(): SimpleNamespace(status=EvidenceStatus.EMPTY, content_hash="h")}
+    elif receipt == "missing_column":
+        entries[KRX_DAILY_MARKET_SOURCE] = {DAY.isoformat(): SimpleNamespace(status=EvidenceStatus.SUCCESS, content_hash="h")}
+    catalog = _ReconcileCatalog(entries)
+    frame = pl.DataFrame({"ticker": ["000001"]})
+    if receipt != "missing_column":
+        frame = frame.with_columns(source_hash=pl.lit("h"))
+
+    assert jobs._krx_partition_sourced(catalog, DAY, frame) is False  # type: ignore[arg-type]
+
+
+def _shadow_silver(day: date, *, source_hash: str, broker: bool) -> object:
+    import polars as pl
+
+    from src.data.daily_market_silver import _SCHEMA
+
+    row = {
+        "session": day, "instrument_id": "KRX:000001", "ticker": "000001", "market": "KOSPI",
+        "open": 1010, "high": 1100, "low": 990, "close": 1050, "change": 50, "base_price": 1000,
+        "volume": 500, "trading_value": 2_000_000, "market_cap": 1_050_000, "listed_shares": 1000,
+        "fluc_rate": 5.0, "price_state": "tradable", "invalid_reason": None,
+        "available_at": datetime(day.year, day.month, day.day, 18, 0, tzinfo=KRX_TZ),
+        "source_hash": source_hash, "policy_version": "krx-daily-market-v1",
+    }
+    frame = pl.DataFrame([row], schema=_SCHEMA)
+    return frame.with_columns(source=pl.lit("broker")) if broker else frame
+
+
+def _shadow_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sessions: tuple[date, ...],
+    ls_sessions: tuple[date, ...] = (),
+    krx_sessions: tuple[date, ...] = (),
+    panel_sessions: tuple[date, ...] = (),
+    registry_ok: bool = True,
+) -> SimpleNamespace:
+    import src.data.broker_daily_panel as panel_module
+    from src.core.pit import PITDataError
+    from src.data.evidence_sources import DBSEC_TICKER_MASTER_SOURCE, LS_QUOTE_MASTER_SOURCE
+    from src.data.receipt_catalog import EvidenceStatus
+
+    master_raw = json.dumps({"rows": [{"Iscd": "000001", "MrktClsName": "KOSPI"}]}).encode("utf-8")
+    entries: dict[str, dict[str, SimpleNamespace]] = {DBSEC_TICKER_MASTER_SOURCE: {}, LS_QUOTE_MASTER_SOURCE: {}}
+    for day in sessions:
+        path = tmp_path / "masters" / f"{day.isoformat()}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(master_raw)
+        entries[DBSEC_TICKER_MASTER_SOURCE][day.isoformat()] = SimpleNamespace(
+            status=EvidenceStatus.SUCCESS, content_hash="m", payload_path=path,
+        )
+    for day in ls_sessions:
+        entries[LS_QUOTE_MASTER_SOURCE][day.isoformat()] = SimpleNamespace(
+            status=EvidenceStatus.SUCCESS, content_hash="l", payload_path=tmp_path / "unused",
+        )
+    monkeypatch.setattr("src.data.payload_store.read_payload", lambda path: Path(path).read_bytes())
+    monkeypatch.setattr("src.data.receipt_catalog.ReceiptCatalog", lambda root: _ReconcileCatalog(entries))
+    policy = SimpleNamespace(
+        session_final_time_kst="20:40", lookback_sessions=len(sessions), equity_market_names=("KOSPI", "KOSDAQ"),
+    )
+    monkeypatch.setattr("src.config.load_provider_policy", lambda config: SimpleNamespace(dbsec=policy))
+    monkeypatch.setattr("src.config.load_runtime_config", lambda: None)
+    monkeypatch.setattr("src.data.jobs.dbsec.dbsec_final_sessions", lambda **_: sessions)
+
+    class _Registry:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def require(self, kind: str) -> str:
+            if not registry_ok:
+                raise PITDataError("no daily market dataset")
+            return "ds_daily"
+
+    monkeypatch.setattr("src.data.dataset_registry.DatasetRegistry", _Registry)
+    silver_root = tmp_path / "silver"
+    for day in krx_sessions:
+        part = silver_root / "ds_daily" / f"session={day.isoformat()}" / "part.parquet"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        _shadow_silver(day, source_hash="krx", broker=False).write_parquet(part)  # type: ignore[attr-defined]
+    state_root = tmp_path / "state"
+    for day in panel_sessions:
+        panel_module.write_broker_panel(
+            _shadow_silver(day, source_hash="broker", broker=True), state_root=state_root, session=day,  # type: ignore[arg-type]
+        )
+    return SimpleNamespace(
+        workspace=SimpleNamespace(bronze_root=tmp_path / "bronze", state_root=state_root, silver_root=silver_root),
+    )
+
+
+def test_broker_shadow_without_final_sessions_is_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _shadow_runtime(tmp_path, monkeypatch, sessions=())
+
+    assert jobs._broker_shadow(runtime, now=_morning_now()) == {"panel": [], "compared": [], "missed": []}
+
+
+def test_broker_shadow_without_registry_skips_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    prior = DAY - timedelta(days=1)
+    runtime = _shadow_runtime(tmp_path, monkeypatch, sessions=(prior, DAY), krx_sessions=(prior,),
+                              panel_sessions=(prior,), registry_ok=False)
+
+    assert jobs._broker_shadow(runtime, now=_morning_now()) == {
+        "panel": [], "compared": [], "missed": [prior.isoformat()],
+    }
+
+
+def test_broker_shadow_marks_missed_and_compares_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = DAY - timedelta(days=2)
+    prior = DAY - timedelta(days=1)
+    runtime = _shadow_runtime(
+        tmp_path, monkeypatch, sessions=(before, prior, DAY), ls_sessions=(prior,),
+        krx_sessions=(prior,), panel_sessions=(prior,),
+    )
+
+    first = jobs._broker_shadow(runtime, now=_morning_now())
+    second = jobs._broker_shadow(runtime, now=_morning_now())
+
+    assert first == {"panel": [], "compared": [prior.isoformat()], "missed": [before.isoformat()]}
+    assert second == {"panel": [], "compared": [], "missed": []}
+    compare = json.loads((tmp_path / "state" / "broker_shadow" / "compare" / f"{prior.isoformat()}.json").read_text())
+    assert compare["base_eq_rate"] == 1.0
+    assert json.loads((tmp_path / "state" / "broker_shadow" / "compare" / f"{before.isoformat()}.json").read_text()) == {
+        "missed": True, "session": before.isoformat(),
+    }
+
+
+def test_broker_shadow_writes_newest_panel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.data.broker_daily_panel as panel_module
+
+    runtime = _shadow_runtime(tmp_path, monkeypatch, sessions=(DAY,))
+    monkeypatch.setattr(
+        panel_module, "build_broker_session_frame", lambda **_: _shadow_silver(DAY, source_hash="broker", broker=True),
+    )
+
+    assert jobs._broker_shadow(runtime, now=_morning_now()) == {
+        "panel": [DAY.isoformat()], "compared": [], "missed": [],
+    }
+    assert (tmp_path / "state" / "broker_shadow" / "daily_market" / f"session={DAY.isoformat()}" / "part.parquet").is_file()

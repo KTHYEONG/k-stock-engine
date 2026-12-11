@@ -34,6 +34,7 @@ from src.ops.run_outcome import record_run_outcome
 if TYPE_CHECKING:
     import polars as pl
 
+    from src.data.receipt_catalog import ReceiptCatalog
     from src.data.runtime import DataRuntime
     from src.ops.alert_policy import IncidentKind
     from src.ops.alerts import AlertSender
@@ -645,6 +646,18 @@ def _silver_session_frame(silver_root: Path, dataset_id: str, session: date) -> 
     return None
 
 
+def _krx_partition_sourced(catalog: ReceiptCatalog, session: date, krx: pl.DataFrame) -> bool:
+    """Whether every row of a Silver partition was built from the session's successful KRX receipt."""
+    from src.data.evidence_sources import KRX_DAILY_MARKET_SOURCE
+    from src.data.receipt_catalog import EvidenceStatus
+
+    iso = session.isoformat()
+    receipt = catalog.latest(source=KRX_DAILY_MARKET_SOURCE, natural_keys={iso}).get(iso)
+    if receipt is None or receipt.status is not EvidenceStatus.SUCCESS or "source_hash" not in krx.columns:
+        return False
+    return all(value == receipt.content_hash for value in krx.get_column("source_hash").to_list())
+
+
 def _reconcile_dbsec_sessions(
     runtime: DataRuntime, *, now: datetime,
 ) -> tuple[list[dict[str, object]], bool]:
@@ -685,6 +698,9 @@ def _reconcile_dbsec_sessions(
             continue
         krx = _silver_session_frame(workspace.silver_root, dataset_id, day) if dataset_id is not None else None
         if krx is None or krx.height == 0:
+            continue
+        if not _krx_partition_sourced(catalog, day, krx):
+            _LOG.info("[DATA] stage=dbsec_reconcile session=%s status=SKIPPED reason=non_krx_partition", day.isoformat())
             continue
         tickers = dbsec_jobs.dbsec_master_tickers(
             read_payload(Path(master.payload_path)),
@@ -731,6 +747,87 @@ def _reconcile_dbsec_sessions(
     return entries, reconcile.fallback_readiness(
         history, ready_sessions=int(policy.reconcile_ready_sessions)
     )
+
+
+def _broker_shadow(runtime: DataRuntime, *, now: datetime) -> dict[str, object]:
+    """Shadow-only broker daily panel: build the newest final session and compare every lookback session once."""
+    import polars as pl
+
+    from src.config import load_provider_policy, load_runtime_config
+    from src.data import broker_daily_panel as panel
+    from src.data.dataset_registry import DatasetRegistry
+    from src.data.evidence_sources import DBSEC_TICKER_MASTER_SOURCE, LS_QUOTE_MASTER_SOURCE
+    from src.data.jobs import dbsec as dbsec_jobs
+    from src.data.payload_store import read_payload
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
+
+    policy = load_provider_policy(load_runtime_config()).dbsec
+    workspace = runtime.workspace
+    catalog = ReceiptCatalog(workspace.bronze_root / "catalog")
+    sessions = dbsec_jobs.dbsec_final_sessions(
+        now=now,
+        final_time_kst=datetime.strptime(policy.session_final_time_kst, "%H:%M").time(),
+        lookback=int(policy.lookback_sessions),
+    )
+    if not sessions:
+        return {"panel": [], "compared": [], "missed": []}
+    try:
+        dataset_id: str | None = DatasetRegistry(workspace.state_root).require("daily_market")
+    except PITDataError:
+        dataset_id = None
+    newest = sessions[-1]
+    built: list[str] = []
+    compared: list[str] = []
+    missed: list[str] = []
+    for day in sessions:
+        iso = day.isoformat()
+        master = catalog.latest(source=DBSEC_TICKER_MASTER_SOURCE, natural_keys={iso}).get(iso)
+        if master is not None and master.status is EvidenceStatus.SUCCESS:
+            if day == newest:
+                tickers = dbsec_jobs.dbsec_master_tickers(
+                    read_payload(Path(master.payload_path)), market_names=policy.equity_market_names
+                )
+                frame = panel.build_broker_session_frame(
+                    catalog=catalog,
+                    silver_root=workspace.silver_root,
+                    daily_market_id=dataset_id,
+                    session=day,
+                    tickers=tickers,
+                )
+                if frame is not None:
+                    panel.write_broker_panel(frame, state_root=workspace.state_root, session=day)
+                    built.append(iso)
+            else:
+                ls_master = catalog.latest(source=LS_QUOTE_MASTER_SOURCE, natural_keys={iso}).get(iso)
+                if ls_master is None or ls_master.status is not EvidenceStatus.SUCCESS:
+                    written = panel.write_broker_compare(
+                        {"session": iso, "missed": True}, state_root=workspace.state_root, session=day
+                    )
+                    if written is not None:
+                        missed.append(iso)
+                        _LOG.info("[DATA] stage=ls_quote_master status=MISSED session=%s", iso)
+        panel_path = workspace.state_root / panel.BROKER_PANEL_DIR / f"session={iso}" / "part.parquet"
+        if not panel_path.is_file() or dataset_id is None:
+            continue
+        krx = _silver_session_frame(workspace.silver_root, dataset_id, day)
+        if krx is None or krx.height == 0:
+            continue
+        report = panel.compare_broker_session(broker=pl.read_parquet(panel_path), krx=krx, session=day)
+        if panel.write_broker_compare(report, state_root=workspace.state_root, session=day) is None:
+            continue
+        compared.append(iso)
+        _LOG.info(
+            "[DATA] stage=broker_shadow_compare session=%s base_eq=%s close_eq=%s volume_eq=%s value_p99=%s "
+            "krx_only=%s broker_only=%s",
+            iso,
+            report["base_eq_rate"],
+            report["close_eq_rate"],
+            report["volume_eq_rate"],
+            report["value_rel_p99"],
+            report["krx_only"],
+            report["broker_only"],
+        )
+    return {"panel": built, "compared": compared, "missed": missed}
 
 
 # Matched by name: the ops layer may not import the integrations contract module.
@@ -806,7 +903,14 @@ def collect_dbsec(data_root: Path, *, today: date, now: datetime) -> int:
             metrics={**metrics, "reconciled": [], "fallback_ready": False},
         )
         return 0
-    reconcile_metrics: dict[str, object] = {"reconciled": reconciled, "fallback_ready": fallback_ready}
+    try:
+        shadow: dict[str, object] = _broker_shadow(runtime, now=moment)
+    except Exception as exc:
+        _LOG.warning("[DATA] stage=broker_shadow status=FAILED error=%s", type(exc).__name__)
+        shadow = {"status": "FAILED", "error": type(exc).__name__}
+    reconcile_metrics: dict[str, object] = {
+        "reconciled": reconciled, "fallback_ready": fallback_ready, "broker_shadow": shadow,
+    }
     if incomplete:
         _record(
             root, "collect_dbsec", "DEGRADED", today, moment,

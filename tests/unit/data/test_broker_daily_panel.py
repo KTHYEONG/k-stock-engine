@@ -1,0 +1,393 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pytest
+
+from src.core.pit import PITDataError
+from src.core.time import KRX_TZ
+from src.data import broker_daily_panel as panel
+from src.data import dbsec_reconcile
+from src.data.daily_market_silver import _SCHEMA, PriceState, _classify
+from src.data.evidence_sources import (
+    DBSEC_CLOSING_BAR_SOURCE,
+    DBSEC_DAILY_CHART_SOURCE,
+    LS_DAILY_QUOTE_SOURCE,
+    LS_QUOTE_MASTER_SOURCE,
+)
+from src.data.receipt_catalog import EvidenceStatus, ReceiptIndexEntry
+
+SESSION = date(2026, 12, 10)
+PREVIOUS = date(2026, 12, 9)
+ISO = SESSION.isoformat()
+
+
+class FakeCatalog:
+    def __init__(self) -> None:
+        self.entries: dict[str, dict[str, ReceiptIndexEntry]] = {}
+        self.payloads: dict[str, bytes] = {}
+
+    def put(self, source: str, key: str, rows: list[dict[str, Any]] | None, *, status: EvidenceStatus | None = None) -> None:
+        raw = json.dumps({"rows": rows or []}, sort_keys=True).encode("utf-8")
+        path = f"/fake/{source}/{key}.json"
+        self.payloads[path] = raw
+        state = status or (EvidenceStatus.SUCCESS if rows else EvidenceStatus.EMPTY)
+        entry = ReceiptIndexEntry(
+            source=source,
+            natural_key=key,
+            as_of=SESSION,
+            fiscal_period=None,
+            status=state,
+            content_hash=hashlib.sha256(raw).hexdigest(),
+            retrieved_at=datetime(2026, 12, 10, 21, 0, tzinfo=KRX_TZ),
+            payload_path=Path(path),
+        )
+        self.entries.setdefault(source, {})[key] = entry
+
+    def latest(self, *, source: str, natural_keys: Any) -> dict[str, ReceiptIndexEntry]:
+        table = self.entries.get(source, {})
+        return {key: table[key] for key in natural_keys if key in table}
+
+
+@pytest.fixture
+def payloads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeCatalog:
+    catalog = FakeCatalog()
+
+    def _read(path: Path) -> bytes:
+        return catalog.payloads[str(path)]
+
+    monkeypatch.setattr(panel, "read_payload", _read)
+    monkeypatch.setattr(dbsec_reconcile, "read_payload", _read)
+    return catalog
+
+
+def _populate(catalog: FakeCatalog, *, base: int = 1000, value_tickers: tuple[str, ...] = ("000001", "000002")) -> None:
+    catalog.put(
+        LS_QUOTE_MASTER_SOURCE,
+        ISO,
+        [
+            {"shcode": "000001", "gubun": "1", "recprice": str(base)},
+            {"shcode": "000002", "gubun": "2", "recprice": "2000"},
+        ],
+    )
+    daily_rows = [
+        {"shcode": ticker, "volume": 500, "value": 2 if ticker == "000001" else 3} for ticker in value_tickers
+    ]
+    catalog.put(LS_DAILY_QUOTE_SOURCE, ISO, daily_rows)
+    for ticker, close, volume in (("000001", "1050", "500"), ("000002", "1900", "700")):
+        key = f"{ISO}:{ticker}"
+        catalog.put(
+            DBSEC_DAILY_CHART_SOURCE,
+            key,
+            [{"Date": "20261210", "Oprc": "1010", "Hprc": "1100", "Lprc": "990", "Prpr": "1050", "AcmlVol": volume}],
+        )
+        catalog.put(
+            DBSEC_CLOSING_BAR_SOURCE,
+            key,
+            [{"Date": "20261210", "Hour": "153000", "Oprc": "1", "Hprc": "1", "Lprc": "1", "Prpr": close, "CntgVol": "10"}],
+        )
+
+
+def _silver_root(tmp_path: Path, *, listed: dict[str, int]) -> Path:
+    root = tmp_path / "silver"
+    part = root / "ds_daily" / f"session={PREVIOUS.isoformat()}" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {"ticker": list(listed), "listed_shares": list(listed.values())},
+        schema={"ticker": pl.String, "listed_shares": pl.Int64},
+    ).write_parquet(part)
+    return root
+
+
+def _build(catalog: FakeCatalog, silver: Path, tickers: tuple[str, ...] = ("000001", "000002")) -> pl.DataFrame | None:
+    return panel.build_broker_session_frame(
+        catalog=catalog,  # type: ignore[arg-type]
+        silver_root=silver,
+        daily_market_id="ds_daily",
+        session=SESSION,
+        tickers=tickers,
+    )
+
+
+def test_full_evidence_builds_schema_plus_source(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    silver = _silver_root(tmp_path, listed={"000001": 1000, "000002": 300})
+
+    frame = _build(payloads, silver)
+
+    assert frame is not None
+    assert frame.columns == [*_SCHEMA, "source"]
+    first = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    assert first["base_price"] == 1000
+    assert first["close"] == 1050
+    assert first["change"] == 50
+    assert first["fluc_rate"] == 5.0
+    assert first["volume"] == 500
+    assert first["trading_value"] == 2 * 1_000_000
+    assert first["market_cap"] == 1050 * 1000
+    assert first["market"] == "KOSPI"
+    assert first["source"] == "broker"
+    assert first["price_state"] == PriceState.TRADABLE.value
+    assert first["available_at"] == datetime.combine(SESSION, time(18, 0), tzinfo=KRX_TZ)
+
+
+def test_missing_receipt_returns_none(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    payloads.entries.pop(LS_DAILY_QUOTE_SOURCE)
+    silver = _silver_root(tmp_path, listed={"000001": 1000})
+
+    assert _build(payloads, silver) is None
+
+
+def test_ticker_without_value_is_invalid_not_dropped(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads, value_tickers=("000001",))
+    silver = _silver_root(tmp_path, listed={"000001": 1000, "000002": 300})
+
+    frame = _build(payloads, silver)
+
+    assert frame is not None
+    assert frame.height == 2
+    missing = frame.filter(pl.col("ticker") == "000002").row(0, named=True)
+    assert missing["price_state"] == "invalid"
+    assert missing["invalid_reason"] == "missing_value"
+    assert missing["trading_value"] is None
+
+
+def test_missing_listed_shares_is_invalid(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    silver = _silver_root(tmp_path, listed={"000001": 1000})
+
+    frame = _build(payloads, silver)
+
+    assert frame is not None
+    row = frame.filter(pl.col("ticker") == "000002").row(0, named=True)
+    assert row["invalid_reason"] == "missing_listed_shares"
+    assert row["market_cap"] is None
+
+
+def test_classify_is_reused(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads, base=0)
+    silver = _silver_root(tmp_path, listed={"000001": 1000, "000002": 300})
+
+    frame = _build(payloads, silver)
+
+    assert frame is not None
+    row = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    state, reason = _classify(
+        open_price=1010,
+        high_price=1100,
+        low_price=990,
+        close=1050,
+        change=1050,
+        base_price=0,
+        volume=500,
+        fluc_rate=0.0,
+        tolerance=0.01,
+    )
+    assert row["price_state"] == state.value
+    assert row["invalid_reason"] == reason
+    assert row["fluc_rate"] is None
+
+
+def test_write_is_atomic_and_overwrites(tmp_path: Path) -> None:
+    first = pl.DataFrame({"ticker": ["000001"], "close": [1]})
+    second = pl.DataFrame({"ticker": ["000001", "000002"], "close": [1, 2]})
+
+    target = panel.write_broker_panel(first, state_root=tmp_path, session=SESSION)
+    replaced = panel.write_broker_panel(second, state_root=tmp_path, session=SESSION)
+
+    assert target == replaced
+    assert target == tmp_path / panel.BROKER_PANEL_DIR / f"session={ISO}" / "part.parquet"
+    assert pl.read_parquet(target).height == 2
+    assert sorted(p.name for p in target.parent.iterdir()) == ["part.parquet"]
+
+
+def _compare_row(ticker: str, **overrides: object) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "ticker": ticker,
+        "price_state": "tradable",
+        "base_price": 1000,
+        "close": 1050,
+        "open": 1010,
+        "high": 1100,
+        "low": 990,
+        "volume": 500,
+        "trading_value": 2_000_000,
+        "market_cap": 1_050_000,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_compare_rates_exact(tmp_path: Path) -> None:
+    krx = pl.DataFrame(
+        [
+            _compare_row("A"),
+            _compare_row("B"),
+            _compare_row("C"),
+            _compare_row("D"),
+        ]
+    )
+    broker = pl.DataFrame(
+        [
+            _compare_row("A"),
+            _compare_row("B", close=1051, trading_value=2_200_000),
+            _compare_row("C", base_price=999),
+            _compare_row("E"),
+        ]
+    )
+
+    report = panel.compare_broker_session(broker=broker, krx=krx, session=SESSION)
+
+    assert report["n_krx"] == 4
+    assert report["n_broker"] == 4
+    assert report["krx_only"] == 1
+    assert report["broker_only"] == 1
+    assert report["n_compared"] == 3
+    assert report["base_eq_rate"] == pytest.approx(2 / 3)
+    assert report["close_eq_rate"] == pytest.approx(2 / 3)
+    assert report["open_eq_rate"] == 1.0
+    assert report["volume_eq_rate"] == 1.0
+    assert report["value_rel_p50"] == 0.0
+    assert report["value_rel_p99"] == pytest.approx(0.1)
+    assert report["mcap_rel_p99"] == 0.0
+    assert report["samples"]["close"] == ["B"]  # type: ignore[index]
+    assert report["samples"]["base_price"] == ["C"]  # type: ignore[index]
+    assert report["samples"]["open"] == []  # type: ignore[index]
+
+
+def test_compare_written_once(tmp_path: Path) -> None:
+    report = {"session": ISO, "missed": False, "n_compared": 1}
+
+    first = panel.write_broker_compare(report, state_root=tmp_path, session=SESSION)
+    assert first is not None
+    before = first.read_text(encoding="utf-8")
+    second = panel.write_broker_compare({**report, "n_compared": 9}, state_root=tmp_path, session=SESSION)
+
+    assert second is None
+    assert first.read_text(encoding="utf-8") == before
+    assert json.loads(before)["n_compared"] == 1
+
+
+def _mutate_row(payloads: FakeCatalog, source: str, key: str, mutate: Any) -> None:
+    entry = payloads.entries[source][key]
+    document = json.loads(payloads.payloads[str(entry.payload_path)])
+    mutate(document["rows"][0])
+    raw = json.dumps(document, sort_keys=True).encode("utf-8")
+    payloads.payloads[str(entry.payload_path)] = raw
+    payloads.entries[source][key] = replace(entry, content_hash=hashlib.sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, None), (True, None), (7, 7), (7.0, 7), (7.5, None), (" 1,000 ", 1000), ("  ", None), ("x", None), ([], None)],
+)
+def test_optional_int_accepts_only_plain_integers(value: object, expected: int | None) -> None:
+    assert panel._optional_int(value) == expected
+
+
+@pytest.mark.parametrize("raw", [b"{", b'{"rows": 1}', b'{"rows": [1]}'])
+def test_malformed_broker_envelope_fails_closed(payloads: FakeCatalog, tmp_path: Path, raw: bytes) -> None:
+    _populate(payloads)
+    entry = payloads.entries[LS_QUOTE_MASTER_SOURCE][ISO]
+    payloads.payloads[str(entry.payload_path)] = raw
+    payloads.entries[LS_QUOTE_MASTER_SOURCE][ISO] = replace(entry, content_hash=hashlib.sha256(raw).hexdigest())
+
+    with pytest.raises(PITDataError):
+        _build(payloads, _silver_root(tmp_path, listed={"000001": 1000}))
+
+
+def test_envelope_hash_mismatch_fails_closed(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    entry = payloads.entries[LS_DAILY_QUOTE_SOURCE][ISO]
+    payloads.entries[LS_DAILY_QUOTE_SOURCE][ISO] = replace(entry, content_hash="0" * 64)
+
+    with pytest.raises(PITDataError):
+        _build(payloads, _silver_root(tmp_path, listed={"000001": 1000}))
+
+
+def test_incomplete_evidence_returns_none(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    payloads.entries[LS_QUOTE_MASTER_SOURCE].pop(ISO)
+    assert _build(payloads, _silver_root(tmp_path, listed={"000001": 1000})) is None
+
+    _populate(payloads)
+    payloads.entries[DBSEC_CLOSING_BAR_SOURCE].pop(f"{ISO}:000002")
+    assert _build(payloads, _silver_root(tmp_path, listed={"000001": 1000})) is None
+
+
+@pytest.mark.parametrize(
+    ("source", "key", "mutate", "reason"),
+    [
+        (LS_QUOTE_MASTER_SOURCE, ISO, lambda row: row.update(gubun="9"), "missing_market"),
+        (LS_QUOTE_MASTER_SOURCE, ISO, lambda row: row.pop("recprice"), "missing_base"),
+        (DBSEC_CLOSING_BAR_SOURCE, f"{ISO}:000001", lambda row: row.update(Prpr=""), "missing_close"),
+        (DBSEC_DAILY_CHART_SOURCE, f"{ISO}:000001", lambda row: row.update(Oprc=""), "missing_daily"),
+    ],
+)
+def test_missing_field_is_named_not_dropped(
+    payloads: FakeCatalog, tmp_path: Path, source: str, key: str, mutate: Any, reason: str,
+) -> None:
+    _populate(payloads)
+    _mutate_row(payloads, source, key, mutate)
+
+    frame = _build(payloads, _silver_root(tmp_path, listed={"000001": 1000, "000002": 300}))
+
+    assert frame is not None
+    row = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    assert row["price_state"] == "invalid"
+    assert row["invalid_reason"] == reason
+
+
+def test_carry_uses_only_prior_partitions(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    silver = _silver_root(tmp_path, listed={"000001": 1000})
+    dataset = silver / "ds_daily"
+    future = dataset / "session=2026-12-11"
+    future.mkdir()
+    pl.DataFrame({"ticker": ["000002"], "listed_shares": [5]}, schema={"ticker": pl.String, "listed_shares": pl.Int64}).write_parquet(
+        future / "part.parquet"
+    )
+    (dataset / "session=not-a-date").mkdir()
+    (dataset / "session=2026-12-08").mkdir()
+
+    frame = _build(payloads, silver)
+
+    assert frame is not None
+    listed = dict(zip(frame["ticker"].to_list(), frame["listed_shares"].to_list(), strict=True))
+    assert listed == {"000001": 1000, "000002": None}
+    absent = panel.build_broker_session_frame(
+        catalog=payloads,  # type: ignore[arg-type]
+        silver_root=silver,
+        daily_market_id=None,
+        session=SESSION,
+        tickers=("000001",),
+    )
+    assert absent is not None
+    assert absent["invalid_reason"].to_list() == ["missing_listed_shares"]
+
+
+def test_compare_with_no_tradable_overlap_has_no_rates(tmp_path: Path) -> None:
+    krx = pl.DataFrame([_compare_row("A")])
+    broker = pl.DataFrame([_compare_row("A", price_state="invalid")])
+
+    report = panel.compare_broker_session(broker=broker.head(0), krx=krx, session=SESSION)
+
+    assert report["base_eq_rate"] is None
+    assert report["value_rel_p99"] is None
+    assert report["krx_only"] == 1
+
+
+def test_carry_scan_stops_once_all_tickers_are_carried(payloads: FakeCatalog, tmp_path: Path) -> None:
+    silver = _silver_root(tmp_path, listed={"000001": 1000})
+    (silver / "ds_daily" / "session=2026-12-08").mkdir()
+
+    assert panel._carried_listed_shares(silver, "ds_daily", SESSION, ["000001"]) == {"000001": 1000}
+    assert panel._carried_listed_shares(silver, None, SESSION, ["000001"]) == {}
+    assert panel._carried_listed_shares(tmp_path / "absent", "ds_daily", SESSION, ["000001"]) == {}
