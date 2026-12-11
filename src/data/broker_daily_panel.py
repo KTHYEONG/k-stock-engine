@@ -307,12 +307,13 @@ def compare_broker_session(*, broker: pl.DataFrame, krx: pl.DataFrame, session: 
         mismatches = sorted(t for t in tradable if krx_by[t][field] != broker_by[t][field])
         report[rate_name] = (len(tradable) - len(mismatches)) / len(tradable) if tradable else None
         samples[field] = mismatches[:_SAMPLE_LIMIT]
-    for name, field, quantiles in (
-        ("value_rel", "trading_value", (("p50", 0.5), ("p99", 0.99))),
-        ("mcap_rel", "market_cap", (("p99", 0.99),)),
+    # Vendor reports trading value in whole millions with unknown rounding, so one full unit of slack.
+    for name, field, slack, quantiles in (
+        ("value_rel", "trading_value", _VALUE_UNIT_KRW, (("p50", 0.5), ("p99", 0.99))),
+        ("mcap_rel", "market_cap", 0, (("p99", 0.99),)),
     ):
         diffs = [
-            abs(broker_by[t][field] - krx_by[t][field]) / krx_by[t][field]
+            max(0, abs(broker_by[t][field] - krx_by[t][field]) - slack) / krx_by[t][field]
             for t in tradable
             if krx_by[t][field] and broker_by[t][field] is not None
         ]

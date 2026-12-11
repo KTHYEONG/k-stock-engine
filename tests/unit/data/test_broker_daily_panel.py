@@ -255,11 +255,23 @@ def test_compare_rates_exact(tmp_path: Path) -> None:
     assert report["open_eq_rate"] == 1.0
     assert report["volume_eq_rate"] == 1.0
     assert report["value_rel_p50"] == 0.0
-    assert report["value_rel_p99"] == pytest.approx(0.1)
+    assert report["value_rel_p99"] == 0.0
     assert report["mcap_rel_p99"] == 0.0
     assert report["samples"]["close"] == ["B"]  # type: ignore[index]
     assert report["samples"]["base_price"] == ["C"]  # type: ignore[index]
     assert report["samples"]["open"] == []  # type: ignore[index]
+
+
+def test_compare_value_slack_is_one_reporting_unit() -> None:
+    krx = pl.DataFrame([_compare_row("A", trading_value=317_413_000), _compare_row("B", trading_value=10_000_000)])
+    broker = pl.DataFrame(
+        [_compare_row("A", trading_value=317_000_000), _compare_row("B", trading_value=12_000_000)]
+    )
+
+    report = panel.compare_broker_session(broker=broker, krx=krx, session=SESSION)
+
+    assert report["value_rel_p50"] == pytest.approx(0.0)
+    assert report["value_rel_p99"] == pytest.approx(0.1)
 
 
 def test_compare_written_once(tmp_path: Path) -> None:
