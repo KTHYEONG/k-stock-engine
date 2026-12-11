@@ -1381,7 +1381,74 @@ def test_collect_eve_required_block_exit_one(
 def test_collect_dbsec_includes_ls_steps() -> None:
     from src.ops.jobs import DBSEC_COLLECT_STEPS
 
-    assert {"ls_quote_master", "ls_daily_quote"} <= DBSEC_COLLECT_STEPS
+    assert {"ls_quote_master", "ls_daily_quote", "dbsec_series_chart"} <= DBSEC_COLLECT_STEPS
+
+
+class _SeriesStubCatalog:
+    def __init__(self, entry: SimpleNamespace) -> None:
+        self._entry = entry
+
+    def latest(self, *, source: str, natural_keys: object) -> dict[str, SimpleNamespace]:
+        from src.data.evidence_sources import DBSEC_SERIES_CHART_SOURCE
+
+        if source != DBSEC_SERIES_CHART_SOURCE:
+            return {}
+        return {key: self._entry for key in natural_keys if key == self._entry.natural_key}  # type: ignore[attr-defined]
+
+
+def _series_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, compare_error: bool) -> SimpleNamespace:
+    from src.config import load_runtime_config as _load_real_config
+    from src.data import broker_seal_eligibility as seal
+    from src.data.receipt_catalog import EvidenceStatus
+
+    entry = SimpleNamespace(natural_key=DAY.isoformat(), status=EvidenceStatus.SUCCESS, content_hash="s", payload_path=tmp_path)
+    real_config = _load_real_config()
+    monkeypatch.setattr("src.config.load_runtime_config", lambda: real_config)
+    monkeypatch.setattr("src.data.receipt_catalog.ReceiptCatalog", lambda root: _SeriesStubCatalog(entry))
+
+    class _Registry:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def require(self, kind: str) -> str:
+            return "ds"
+
+    monkeypatch.setattr("src.data.dataset_registry.DatasetRegistry", _Registry)
+    monkeypatch.setattr(jobs, "_krx_series_row", lambda *args, **kwargs: {"index_level": 1.0})
+    monkeypatch.setattr(jobs, "_series_payload_rows", lambda _entry: [])
+
+    def _compare(**_kwargs: object) -> dict[str, object]:
+        if compare_error:
+            raise ValueError("injected series failure")
+        return {"session": DAY.isoformat(), "missing": []}
+
+    monkeypatch.setattr(seal, "compare_series_session", _compare)
+    return SimpleNamespace(
+        workspace=SimpleNamespace(
+            bronze_root=tmp_path / "bronze", state_root=tmp_path / "state", silver_root=tmp_path / "silver",
+        ),
+    )
+
+
+def test_broker_series_compare_writes_once_and_reports_fail_closed_eligibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _series_runtime(tmp_path, monkeypatch, compare_error=False)
+
+    metrics = jobs._series_shadow(runtime, sessions=(DAY,), now=_morning_now())
+
+    assert metrics == {"series_compared": [DAY.isoformat()], "eligible": False, "eligibility_reasons": ["no_evidence"]}
+    assert (tmp_path / "state" / "broker_shadow" / "series_compare" / f"{DAY.isoformat()}.json").is_file()
+
+
+def test_broker_series_compare_error_is_recorded_not_raised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _series_runtime(tmp_path, monkeypatch, compare_error=True)
+
+    metrics = jobs._series_shadow(runtime, sessions=(DAY,), now=_morning_now())
+
+    assert metrics["series_error"] == "ValueError"
+    assert metrics["series_compared"] == []
+    assert metrics["eligible"] is False
 
 
 def test_collect_dbsec_degrades_on_failed_ls_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1742,6 +1809,7 @@ def test_collect_dbsec_runs_only_dbsec_steps(tmp_path: Path, monkeypatch: pytest
     expected = [name for name, _ in _default_collection_steps() if name in DBSEC_COLLECT_STEPS]
     assert seen == expected == [
         "dbsec_ticker_master", "dbsec_daily_chart", "dbsec_closing_bar", "ls_quote_master", "ls_daily_quote",
+        "dbsec_series_chart",
     ]
     assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_dbsec": "OK"}
 
@@ -3389,6 +3457,11 @@ def _shadow_silver(day: date, *, source_hash: str, broker: bool) -> object:
     return frame.with_columns(source=pl.lit("broker")) if broker else frame
 
 
+_NO_SERIES: dict[str, object] = {
+    "series_compared": [], "eligible": False, "eligibility_reasons": ["no_evidence"],
+}
+
+
 def _shadow_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3423,7 +3496,10 @@ def _shadow_runtime(
         session_final_time_kst="20:40", lookback_sessions=len(sessions), equity_market_names=("KOSPI", "KOSDAQ"),
     )
     monkeypatch.setattr("src.config.load_provider_policy", lambda config: SimpleNamespace(dbsec=policy))
-    monkeypatch.setattr("src.config.load_runtime_config", lambda: None)
+    from src.config import load_runtime_config as _load_real_config
+
+    real_config = _load_real_config()
+    monkeypatch.setattr("src.config.load_runtime_config", lambda: real_config)
     monkeypatch.setattr("src.data.jobs.dbsec.dbsec_final_sessions", lambda **_: sessions)
 
     class _Registry:
@@ -3463,7 +3539,7 @@ def test_broker_shadow_without_registry_skips_comparison(tmp_path: Path, monkeyp
                               panel_sessions=(prior,), registry_ok=False)
 
     assert jobs._broker_shadow(runtime, now=_morning_now()) == {
-        "panel": [], "compared": [], "missed": [prior.isoformat()],
+        "panel": [], "compared": [], "missed": [prior.isoformat()], **_NO_SERIES,
     }
 
 
@@ -3478,8 +3554,10 @@ def test_broker_shadow_marks_missed_and_compares_once(tmp_path: Path, monkeypatc
     first = jobs._broker_shadow(runtime, now=_morning_now())
     second = jobs._broker_shadow(runtime, now=_morning_now())
 
-    assert first == {"panel": [], "compared": [prior.isoformat()], "missed": [before.isoformat()]}
-    assert second == {"panel": [], "compared": [], "missed": []}
+    assert first == {
+        "panel": [], "compared": [prior.isoformat()], "missed": [before.isoformat()], **_NO_SERIES,
+    }
+    assert second == {"panel": [], "compared": [], "missed": [], **_NO_SERIES}
     compare = json.loads((tmp_path / "state" / "broker_shadow" / "compare" / f"{prior.isoformat()}.json").read_text())
     assert compare["base_eq_rate"] == 1.0
     assert json.loads((tmp_path / "state" / "broker_shadow" / "compare" / f"{before.isoformat()}.json").read_text()) == {
@@ -3496,6 +3574,55 @@ def test_broker_shadow_writes_newest_panel(tmp_path: Path, monkeypatch: pytest.M
     )
 
     assert jobs._broker_shadow(runtime, now=_morning_now()) == {
-        "panel": [DAY.isoformat()], "compared": [], "missed": [],
+        "panel": [DAY.isoformat()], "compared": [], "missed": [], **_NO_SERIES,
     }
     assert (tmp_path / "state" / "broker_shadow" / "daily_market" / f"session={DAY.isoformat()}" / "part.parquet").is_file()
+
+
+def test_series_payload_rows_checks_hash_and_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    raw = json.dumps({"rows": [{"code": "3001", "Prpr": 1.0}, "skip-me"]}).encode("utf-8")
+    monkeypatch.setattr(
+        "src.data.payload_store.read_payload", lambda path: b"[]" if Path(path).name == "no" else raw,
+    )
+    good = SimpleNamespace(payload_path=tmp_path, content_hash=hashlib.sha256(raw).hexdigest())
+    bad_hash = SimpleNamespace(payload_path=tmp_path, content_hash="0")
+    no_rows = SimpleNamespace(payload_path=tmp_path / "no", content_hash=hashlib.sha256(b"[]").hexdigest())
+
+    assert jobs._series_payload_rows(good) == [{"code": "3001", "Prpr": 1.0}]
+    with pytest.raises(PITDataError, match="hash mismatch"):
+        jobs._series_payload_rows(bad_hash)
+    with pytest.raises(PITDataError, match="no rows list"):
+        jobs._series_payload_rows(no_rows)
+
+
+def test_krx_series_row_reads_partition_and_attaches_identity(tmp_path: Path) -> None:
+    import polars as pl
+
+    silver_root = tmp_path / "silver"
+    assert jobs._krx_series_row(silver_root, None, DAY, {"ticker": "153130"}) is None
+    assert jobs._krx_series_row(silver_root, "ds_cash", DAY, {"ticker": "153130"}) is None
+    part = silver_root / "ds_cash" / f"session={DAY.isoformat()}" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"cash_close": [10000]}).write_parquet(part)
+
+    row = jobs._krx_series_row(silver_root, "ds_cash", DAY, {"ticker": "153130"})
+
+    assert row == {"cash_close": 10000, "ticker": "153130"}
+
+
+def test_series_shadow_skips_missing_krx_rows_and_existing_compare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _series_runtime(tmp_path, monkeypatch, compare_error=False)
+    monkeypatch.setattr(jobs, "_krx_series_row", lambda *args, **kwargs: None)
+
+    assert jobs._series_shadow(runtime, sessions=(DAY,), now=_morning_now())["series_compared"] == []
+
+    monkeypatch.setattr(jobs, "_krx_series_row", lambda *args, **kwargs: {"index_level": 1.0})
+    first = jobs._series_shadow(runtime, sessions=(DAY,), now=_morning_now())
+    second = jobs._series_shadow(runtime, sessions=(DAY,), now=_morning_now())
+
+    assert first["series_compared"] == [DAY.isoformat()]
+    assert second["series_compared"] == []

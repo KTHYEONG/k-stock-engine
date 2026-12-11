@@ -202,6 +202,7 @@ OPTIONAL_COLLECTION_JOBS: Final[frozenset[str]] = frozenset({
     "dbsec_closing_bar",
     "ls_quote_master",
     "ls_daily_quote",
+    "dbsec_series_chart",
 })
 
 
@@ -1479,6 +1480,7 @@ def _run_dbsec_collection_step(
     """Run one DB Securities fallback collection job without duplicating runner wiring."""
     from src.config import load_provider_policy, load_runtime_config
     from src.data.jobs.dbsec import build_dbsec_job_context, resolve_dbsec_job
+    from src.data.jobs.dbsec_series import DBSEC_SERIES_JOBS, resolve_dbsec_series_job
     from src.data.jobs.runner import run_job
     from src.integrations.dbsec.client import build_scoped_dbsec_client
     from src.integrations.quota import ProviderQuotaStateStore
@@ -1492,8 +1494,9 @@ def _run_dbsec_collection_step(
             quota_store=ProviderQuotaStateStore(ctx.runtime.workspace.state_root / "quota"),
         )
     job_ctx = build_dbsec_job_context(runtime=ctx.runtime, provider=provider, collector=collector)
+    job = resolve_dbsec_series_job(job_name) if job_name in DBSEC_SERIES_JOBS else resolve_dbsec_job(job_name)
     report = run_job(
-        resolve_dbsec_job(job_name),
+        job,
         job_ctx,
         chunk_size=int(provider.dbsec.chunk_units),
         max_chunks=None,
@@ -1859,6 +1862,12 @@ def _default_collection_steps() -> tuple[CollectionStep, ...]:
             "ls_daily_quote",
             lambda ctx, *, dry_run, emit: _run_ls_quote_collection_step(
                 ctx, "ls_daily_quote", dry_run=dry_run, emit=emit
+            ),
+        ),
+        (
+            "dbsec_series_chart",
+            lambda ctx, *, dry_run, emit: _run_dbsec_collection_step(
+                ctx, "dbsec_series_chart", dry_run=dry_run, emit=emit
             ),
         ),
     )

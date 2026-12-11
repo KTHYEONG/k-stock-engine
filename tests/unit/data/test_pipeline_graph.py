@@ -582,7 +582,7 @@ def test_refresh_scope_collect_dry_run_reports_pending(tmp_path: Path) -> None:
     report = refresh_scope(ctx, collect=True, dry_run=True, emit=events.append)
     assert report.status == "dry_run"
     assert report.planned == ()
-    assert len(report.collection) == 21
+    assert len(report.collection) == 22
     assert {str(step["job"]) for step in report.collection} == {
         "dart_corp_codes", "dart_disclosures", "dart_facts", "dividend_decisions",
         "earnings_releases",
@@ -592,7 +592,7 @@ def test_refresh_scope_collect_dry_run_reports_pending(tmp_path: Path) -> None:
         "kind_notice_search", "kind_notice_documents",
         "ls_investor_flow", "kis_investor_flow", "kis_industry",
         "dbsec_ticker_master", "dbsec_daily_chart", "dbsec_closing_bar",
-        "ls_quote_master", "ls_daily_quote",
+        "ls_quote_master", "ls_daily_quote", "dbsec_series_chart",
     }
 
 
@@ -2027,11 +2027,12 @@ def test_default_collection_steps_end_with_dbsec_in_registry_order(tmp_path: Pat
 
     names = [name for name, _ in graph._default_collection_steps()]
 
-    assert names[-5:] == [
+    assert names[-6:] == [
         "dbsec_ticker_master", "dbsec_daily_chart", "dbsec_closing_bar", "ls_quote_master", "ls_daily_quote",
+        "dbsec_series_chart",
     ]
     assert "dbsec_ticker_master" in graph.OPTIONAL_COLLECTION_JOBS
-    assert {"ls_quote_master", "ls_daily_quote"} <= graph.OPTIONAL_COLLECTION_JOBS
+    assert {"ls_quote_master", "ls_daily_quote", "dbsec_series_chart"} <= graph.OPTIONAL_COLLECTION_JOBS
 
 
 def test_industry_snapshot_runs_after_flow_steps_and_before_dbsec() -> None:

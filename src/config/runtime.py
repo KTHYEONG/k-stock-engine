@@ -28,6 +28,7 @@ class RuntimeConfig(BaseModel):
     hedge_series: Path
     trend_series: Path
     cash_series: Path
+    broker_seal: Path
     engine: Path
     research_protocol: Path
     futures_constants: Path

@@ -56,6 +56,7 @@ _SUCCESS_RSP_CD: Final = "00000"
 _LEGACY_FILENAME: Final = "dbsec_token_prod.json"
 _LEGACY_LIVE_MARGIN_SECONDS: Final = 600.0
 _TICKER_PATTERN: Final = re.compile(r"^[0-9A-Z]{6}$")
+_INDEX_CODE_PATTERN: Final = re.compile(r"^[0-9A-Z]{4}$")
 _LEGACY_FALLBACK_LOGGED: Final = {"done": False}
 
 
@@ -328,6 +329,13 @@ class DbsecClient:
             raise ValueError(f"invalid ticker {ticker!r}: expected 6 chars [0-9A-Z]")
         return text
 
+    @staticmethod
+    def _check_index_code(code: str) -> str:
+        text = code.strip()
+        if not _INDEX_CODE_PATTERN.fullmatch(text):
+            raise ValueError(f"invalid index code {code!r}: expected 4 chars [0-9A-Z]")
+        return text
+
     def fetch_ticker_master(self, market_div: Literal["J", "NJ", "E", "EN"]) -> tuple[dict[str, Any], ...]:
         """Return JCODES rows exactly as returned for one market division."""
         if market_div not in ("J", "NJ", "E", "EN"):
@@ -342,9 +350,25 @@ class DbsecClient:
             )
         return tuple(dict(row) for row in rows if isinstance(row, dict))
 
-    def fetch_daily_chart(self, ticker: str, start: date, end: date, *, adjusted: bool) -> tuple[dict[str, Any], ...]:
-        """Return CHARTDAY rows for ``[start, end]`` with zero-date padding rows removed."""
-        symbol = self._check_ticker(ticker)
+    def fetch_daily_chart(
+        self,
+        ticker: str,
+        start: date,
+        end: date,
+        *,
+        adjusted: bool,
+        market_div: Literal["J", "U"] = "J",
+    ) -> tuple[dict[str, Any], ...]:
+        """Return CHARTDAY rows for ``[start, end]`` with zero-date padding rows removed.
+
+        ``market_div`` "U" queries an index code (4 chars) instead of a stock/ETF ticker.
+        """
+        if market_div == "U":
+            symbol = self._check_index_code(ticker)
+        elif market_div == "J":
+            symbol = self._check_ticker(ticker)
+        else:
+            raise ValueError(f"invalid market_div {market_div!r}: expected J or U")
         if start > end:
             raise ValueError(f"invalid range {start!s} > {end!s}")
         data = self._post_with_auth_refresh(
@@ -352,7 +376,7 @@ class DbsecClient:
             _CHART_SCOPE,
             {
                 "InputOrgAdjPrc": "1" if adjusted else "0",
-                "InputCondMrktDivCode": "J",
+                "InputCondMrktDivCode": market_div,
                 "InputIscd1": symbol,
                 "InputDate1": start.strftime("%Y%m%d"),
                 "InputDate2": end.strftime("%Y%m%d"),

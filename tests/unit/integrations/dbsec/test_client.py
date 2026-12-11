@@ -971,3 +971,49 @@ def test_real_transport_keeps_coded_403_terminal(tmp_path) -> None:
     with pytest.raises(ProviderTerminalError, match="IGW40011"):
         client.fetch_ticker_master("J")
     assert session.sent == 1
+
+
+def test_daily_chart_index_market_div_sends_u_and_accepts_four_char_code(tmp_path) -> None:
+    broker = _marked_broker(tmp_path, "index-broker")
+    transport = _FakeTransport(_ok_script([{"Date": "20261015"}]) + _ok_script([{"Date": "20261015"}]))
+    from src.integrations.dbsec.client import DbsecClient
+
+    client = DbsecClient(
+        _credentials(),
+        policy=_policy(),
+        token_store=_ScriptedTokenStore(["tok"], broker),
+        transport=transport,
+        scope_pacers={"chart": _NoOpPacer(), "quote": _NoOpPacer()},
+        session=_FakeSession(("tok",)),
+        now=lambda: datetime(2026, 10, 15, tzinfo=UTC),
+    )
+
+    client.fetch_daily_chart("3001", date(2026, 10, 1), date(2026, 10, 15), adjusted=False, market_div="U")
+    client.fetch_daily_chart("005930", date(2026, 10, 1), date(2026, 10, 15), adjusted=False)
+
+    sent = [(body["In"]["InputCondMrktDivCode"], body["In"]["InputIscd1"]) for _, body, _ in transport.calls]
+    assert sent == [("U", "3001"), ("J", "005930")]
+
+
+def test_daily_chart_index_market_div_rejects_five_char_code(tmp_path) -> None:
+    import pytest
+
+    broker = _marked_broker(tmp_path, "index-reject-broker")
+    transport = _FakeTransport(_ok_script([]))
+    from src.integrations.dbsec.client import DbsecClient
+
+    client = DbsecClient(
+        _credentials(),
+        policy=_policy(),
+        token_store=_ScriptedTokenStore(["tok"], broker),
+        transport=transport,
+        scope_pacers={"chart": _NoOpPacer(), "quote": _NoOpPacer()},
+        session=_FakeSession(("tok",)),
+        now=lambda: datetime(2026, 10, 15, tzinfo=UTC),
+    )
+
+    with pytest.raises(ValueError, match="index code"):
+        client.fetch_daily_chart("30011", date(2026, 10, 1), date(2026, 10, 15), adjusted=False, market_div="U")
+    with pytest.raises(ValueError, match="market_div"):
+        client.fetch_daily_chart("3001", date(2026, 10, 1), date(2026, 10, 15), adjusted=False, market_div="NJ")
+    assert transport.calls == []

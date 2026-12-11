@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -34,7 +34,7 @@ from src.ops.run_outcome import record_run_outcome
 if TYPE_CHECKING:
     import polars as pl
 
-    from src.data.receipt_catalog import ReceiptCatalog
+    from src.data.receipt_catalog import ReceiptCatalog, ReceiptIndexEntry
     from src.data.runtime import DataRuntime
     from src.ops.alert_policy import IncidentKind
     from src.ops.alerts import AlertSender
@@ -104,6 +104,7 @@ DBSEC_COLLECT_STEPS: Final[frozenset[str]] = frozenset(
         "dbsec_closing_bar",
         "ls_quote_master",
         "ls_daily_quote",
+        "dbsec_series_chart",
     }
 )
 MORNING_RELAY_JOBS: Final[tuple[str, ...]] = ("kind_notice_search", "kind_notice_documents")
@@ -749,6 +750,114 @@ def _reconcile_dbsec_sessions(
     )
 
 
+def _series_payload_rows(entry: ReceiptIndexEntry) -> list[dict[str, object]]:
+    """Rows of one retained DB series receipt, hash-checked against the catalog entry."""
+    import hashlib
+    import json
+
+    from src.data.payload_store import read_payload
+
+    raw = read_payload(Path(entry.payload_path))
+    if hashlib.sha256(raw).hexdigest() != entry.content_hash:
+        raise PITDataError("retained DB series payload hash mismatch")
+    document = json.loads(raw)
+    rows = document.get("rows") if isinstance(document, dict) else None
+    if not isinstance(rows, list):
+        raise PITDataError("DB series payload carries no rows list")
+    return [dict(row) for row in rows if isinstance(row, dict)]
+
+
+def _krx_series_row(
+    silver_root: Path, dataset_id: str | None, session: date, identity: Mapping[str, str]
+) -> dict[str, object] | None:
+    if dataset_id is None:
+        return None
+    frame = _silver_session_frame(silver_root, dataset_id, session)
+    if frame is None or frame.height == 0:
+        return None
+    return {**frame.row(0, named=True), **identity}
+
+
+def _series_shadow(runtime: DataRuntime, *, sessions: Sequence[date], now: datetime) -> dict[str, object]:
+    """Shadow series compare per lookback session, then one fail-closed seal eligibility verdict."""
+    from src.config import load_runtime_config
+    from src.data import broker_seal_eligibility as seal
+    from src.data.cash_series_silver import load_cash_series_config
+    from src.data.dataset_registry import DatasetRegistry
+    from src.data.evidence_sources import DBSEC_SERIES_CHART_SOURCE
+    from src.data.hedge_series_silver import load_hedge_series_config
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
+
+    config = load_runtime_config()
+    policy = seal.load_broker_seal_policy(config.broker_seal)
+    hedge_cfg = load_hedge_series_config(config.hedge_series)
+    trend_cfg = load_hedge_series_config(config.trend_series)
+    cash_cfg = load_cash_series_config(config.cash_series)
+    workspace = runtime.workspace
+    catalog = ReceiptCatalog(workspace.bronze_root / "catalog")
+    registry = DatasetRegistry(workspace.state_root)
+
+    def _dataset(kind: str) -> str | None:
+        try:
+            return registry.require(kind)
+        except PITDataError:
+            return None
+
+    hedge_ds, trend_ds, cash_ds = _dataset("hedge_series"), _dataset("trend_series"), _dataset("cash_series")
+    compared: list[str] = []
+    error: str | None = None
+    try:
+        for day in sessions:
+            iso = day.isoformat()
+            entry = catalog.latest(source=DBSEC_SERIES_CHART_SOURCE, natural_keys={iso}).get(iso)
+            if entry is None or entry.status is not EvidenceStatus.SUCCESS:
+                continue
+            hedge = _krx_series_row(
+                workspace.silver_root,
+                hedge_ds,
+                day,
+                {"index_name": hedge_cfg.index_name, "ticker": hedge_cfg.inverse_ticker},
+            )
+            trend = _krx_series_row(
+                workspace.silver_root,
+                trend_ds,
+                day,
+                {"index_name": trend_cfg.index_name, "ticker": trend_cfg.inverse_ticker},
+            )
+            cash = _krx_series_row(workspace.silver_root, cash_ds, day, {"ticker": cash_cfg.ticker})
+            if hedge is None or trend is None or cash is None:
+                continue
+            report = seal.compare_series_session(
+                payload={"session": iso, "rows": _series_payload_rows(entry)},
+                hedge=hedge,
+                trend=trend,
+                cash=cash,
+                policy=policy,
+                session=day,
+            )
+            if seal.write_series_compare(report, state_root=workspace.state_root, session=day) is None:
+                continue
+            compared.append(iso)
+            _LOG.info("[DATA] stage=broker_series_compare session=%s missing=%d", iso, len(report["missing"]))  # type: ignore[arg-type]
+    except Exception as exc:
+        error = type(exc).__name__
+        _LOG.error("[DATA] stage=broker_series_compare status=FAILED error=%s", error)
+    verdict = seal.evaluate_seal_eligibility(state_root=workspace.state_root, policy=policy, now=now)
+    _LOG.info(
+        "[DATA] stage=broker_seal_eligibility eligible=%s reasons=%s",
+        verdict.eligible,
+        ",".join(verdict.reasons) or "-",
+    )
+    result: dict[str, object] = {
+        "series_compared": compared,
+        "eligible": verdict.eligible,
+        "eligibility_reasons": list(verdict.reasons),
+    }
+    if error is not None:
+        result["series_error"] = error
+    return result
+
+
 def _broker_shadow(runtime: DataRuntime, *, now: datetime) -> dict[str, object]:
     """Shadow-only broker daily panel: build the newest final session and compare every lookback session once."""
     import polars as pl
@@ -827,7 +936,8 @@ def _broker_shadow(runtime: DataRuntime, *, now: datetime) -> dict[str, object]:
             report["krx_only"],
             report["broker_only"],
         )
-    return {"panel": built, "compared": compared, "missed": missed}
+    series = _series_shadow(runtime, sessions=sessions, now=now)
+    return {"panel": built, "compared": compared, "missed": missed, **series}
 
 
 # Matched by name: the ops layer may not import the integrations contract module.

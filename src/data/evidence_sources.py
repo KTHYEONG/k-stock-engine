@@ -25,6 +25,7 @@ __all__ = [
     "DART_DOCUMENT_SOURCE",
     "DBSEC_CLOSING_BAR_SOURCE",
     "DBSEC_DAILY_CHART_SOURCE",
+    "DBSEC_SERIES_CHART_SOURCE",
     "DBSEC_TICKER_MASTER_SOURCE",
     "DIVIDEND_DECISION_SOURCE",
     "EARNINGS_RELEASE_SOURCE",
@@ -75,6 +76,7 @@ KIND_NOTICE_DOCUMENT_SOURCE = "kind_notice_documents"
 DBSEC_TICKER_MASTER_SOURCE = "dbsec_ticker_master"
 DBSEC_DAILY_CHART_SOURCE = "dbsec_daily_chart"
 DBSEC_CLOSING_BAR_SOURCE = "dbsec_closing_bar"
+DBSEC_SERIES_CHART_SOURCE = "dbsec_series_chart"
 LS_QUOTE_MASTER_SOURCE = "ls_quote_master"
 LS_DAILY_QUOTE_SOURCE = "ls_daily_quote"
 
@@ -369,6 +371,16 @@ SOURCE_CONTRACTS: Final[Mapping[str, SourceContract]] = {
             coverage=CoverageShape.KEYED,
             row_fields=frozenset({"Date", "Hour", "Oprc", "Hprc", "Lprc", "Prpr", "CntgVol"}),
             query_fields=frozenset({"ticker", "session", "bar_count", "row_filter"}),
+        ),
+        SourceContract(
+            source=DBSEC_SERIES_CHART_SOURCE,
+            kind=EvidenceKind.DAILY_MARKET,
+            provider="DBSEC",
+            endpoints=frozenset({"kr-chart/day"}),
+            envelope=EnvelopeFormat.RAW_ROWS_V1,
+            coverage=CoverageShape.KEYED,
+            row_fields=frozenset({"code", "market_div", "Date", "Prpr", "Oprc", "Hprc", "Lprc", "CntgVol"}),
+            query_fields=frozenset({"session"}),
         ),
         SourceContract(
             source=LS_QUOTE_MASTER_SOURCE,

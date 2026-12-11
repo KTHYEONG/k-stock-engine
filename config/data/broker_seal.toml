@@ -1,0 +1,11 @@
+# Broker index/ETF series evidence and seal-eligibility policy (shadow only).
+index_codes = { "코스피 200" = "3001", "코스닥 150" = "2203" }   # keys equal hedge/trend config index_name
+series_etfs = ["251340", "114800", "153130"]
+base_eq_min = 1.0
+close_eq_min = 0.995
+ohlc_eq_min = 0.995
+volume_eq_min = 0.99
+value_rel_p99_max = 0.01
+index_abs_diff_max = 0.005
+index_scale = "1"            # Decimal divisor applied to DB index Prpr; owner adjusts only from series_compare evidence
+min_evidence_sessions = 1
