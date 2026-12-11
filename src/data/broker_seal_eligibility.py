@@ -84,6 +84,16 @@ def _finite_float(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _broker_number(value: object) -> float | None:
+    # DB CHARTDAY returns prices as decimal strings ("776.22"); a non-numeric string is absent, never zero.
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    return _finite_float(value)
+
+
 def _broker_prices(rows: object) -> dict[str, dict[str, object]]:
     prices: dict[str, dict[str, object]] = {}
     if not isinstance(rows, list):
@@ -129,7 +139,7 @@ def compare_series_session(
     index_ratio: dict[str, float | None] = {}
     missing: list[str] = []
     for name, code in policy.index_codes.items():
-        broker_level = _finite_float(broker.get(code, {}).get("Prpr"))
+        broker_level = _broker_number(broker.get(code, {}).get("Prpr"))
         krx_level = krx_index.get(name)
         if broker_level is None or krx_level is None or krx_level == 0.0:
             index_abs_diff[name] = None
@@ -142,7 +152,7 @@ def compare_series_session(
 
     etf_close_eq: dict[str, bool | None] = {}
     for ticker in policy.series_etfs:
-        broker_close = _finite_float(broker.get(ticker, {}).get("Prpr"))
+        broker_close = _broker_number(broker.get(ticker, {}).get("Prpr"))
         krx_close = krx_etf.get(ticker)
         if broker_close is None or krx_close is None:
             etf_close_eq[ticker] = None
@@ -160,10 +170,15 @@ def compare_series_session(
 
 
 def write_series_compare(report: Mapping[str, object], *, state_root: Path, session: date) -> Path | None:
-    """Atomic JSON write, once per session: returns None when the report already exists."""
+    """Atomic JSON write, once per session; returns None when a complete report already exists.
+
+    A stored report with missing entries (or an unreadable one) is replaced, since the missing side can arrive later.
+    """
     target = Path(state_root) / BROKER_SERIES_COMPARE_DIR / f"{session.isoformat()}.json"
     if target.exists():
-        return None
+        existing = _read_json(target)
+        if existing is not None and not existing.get("missing"):
+            return None
 
     def _write(temporary: str) -> None:
         Path(temporary).write_text(json.dumps(report, ensure_ascii=False, sort_keys=True), encoding="utf-8")

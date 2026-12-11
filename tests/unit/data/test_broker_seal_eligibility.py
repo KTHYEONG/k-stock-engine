@@ -281,3 +281,29 @@ def test_evidence_scan_stops_at_min_evidence_sessions(tmp_path: Path) -> None:
 
     assert verdict.eligible is True
     assert verdict.evidence_sessions == ("2026-01-05",)
+
+
+def test_compare_parses_broker_decimal_strings() -> None:
+    from src.data.broker_seal_eligibility import compare_series_session, load_broker_seal_policy
+
+    policy = load_broker_seal_policy(POLICY_PATH)
+    codes = list(policy.index_codes.items())
+    rows = [{"code": code, "Prpr": "1199.73"} for _, code in codes]
+    rows += [{"code": ticker, "Prpr": "2625"} for ticker in policy.series_etfs[:-1]]
+    rows.append({"code": policy.series_etfs[-1], "Prpr": "n/a"})
+    hedge = {"index_name": codes[0][0], "index_level": 1199.73, "ticker": policy.series_etfs[0], "inverse_close": 2625}
+    report = compare_series_session(
+        payload={"rows": rows}, hedge=hedge, trend=None, cash=None, policy=policy, session=SESSION
+    )
+    assert report["index_abs_diff"][codes[0][0]] == 0.0
+    assert report["etf_close_eq"][policy.series_etfs[0]] is True
+    assert policy.series_etfs[-1] in report["missing"]
+
+
+def test_incomplete_series_compare_is_replaced_but_complete_is_kept(tmp_path: Path) -> None:
+    from src.data.broker_seal_eligibility import write_series_compare
+
+    iso = SESSION.isoformat()
+    assert write_series_compare({"session": iso, "missing": ["x"]}, state_root=tmp_path, session=SESSION) is not None
+    assert write_series_compare({"session": iso, "missing": [], "v": 1}, state_root=tmp_path, session=SESSION) is not None
+    assert write_series_compare({"session": iso, "missing": [], "v": 2}, state_root=tmp_path, session=SESSION) is None
