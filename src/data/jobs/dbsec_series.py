@@ -20,11 +20,12 @@ __all__ = ["DBSEC_SERIES_JOBS", "DbsecSeriesChartJob", "resolve_dbsec_series_job
 _LOG = logging.getLogger(__name__)
 _INDEX_MARKET_DIV: Final = "U"
 _STOCK_MARKET_DIV: Final = "J"
-# CHARTDAY "U" (index) rows carry no CntgVol (measured 2026-12-11: 3001/2203 rows have Date/Prpr/Oprc/Hprc/Lprc only).
+# CHARTDAY daily volume is AcmlVol (as in DBSEC_DAILY_CHART_SOURCE); "U" (index) rows carry no volume at all
+# (measured 2026-12-11: 3001/2203 rows have Date/Prpr/Oprc/Hprc/Lprc only).
 _PRICE_FIELDS: Final = ("Date", "Prpr", "Oprc", "Hprc", "Lprc")
 _ROW_FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
     _INDEX_MARKET_DIV: _PRICE_FIELDS,
-    _STOCK_MARKET_DIV: (*_PRICE_FIELDS, "CntgVol"),
+    _STOCK_MARKET_DIV: (*_PRICE_FIELDS, "AcmlVol"),
 }
 
 

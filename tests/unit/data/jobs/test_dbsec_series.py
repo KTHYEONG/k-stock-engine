@@ -43,7 +43,7 @@ def _job():  # type: ignore[no-untyped-def]
 def _row(day: date, price: float = 100.0, market_div: str = "J") -> dict[str, object]:
     row: dict[str, object] = {"Date": day.strftime("%Y%m%d"), "Prpr": price, "Oprc": price, "Hprc": price, "Lprc": price}
     if market_div == "J":
-        row["CntgVol"] = 10
+        row["AcmlVol"] = 10
     return row
 
 
@@ -107,7 +107,7 @@ def test_fetch_makes_five_single_day_calls_and_one_complete_payload(tmp_path: Pa
     assert payloads[0].status is EvidenceStatus.SUCCESS
     assert {row["code"] for row in envelope["rows"]} == {code for code, _ in CODES}
     assert all({"market_div", "Date", "Prpr", "Oprc", "Hprc", "Lprc"} <= set(row) for row in envelope["rows"])
-    assert all(("CntgVol" in row) == (row["market_div"] == "J") for row in envelope["rows"])
+    assert all(("AcmlVol" in row) == (row["market_div"] == "J") for row in envelope["rows"])
 
 
 def test_one_code_without_row_keeps_session_pending(tmp_path: Path) -> None:
@@ -170,7 +170,7 @@ def test_etf_row_without_volume_keeps_session_pending_and_logs_reason(tmp_path: 
     class _NoVolume(_SeriesCollector):
         def fetch_daily_chart(self, ticker, start, end, *, adjusted, market_div="J"):  # type: ignore[no-untyped-def]
             rows = super().fetch_daily_chart(ticker, start, end, adjusted=adjusted, market_div=market_div)
-            return tuple({k: v for k, v in row.items() if k != "CntgVol"} for row in rows)
+            return tuple({k: v for k, v in row.items() if k != "AcmlVol"} for row in rows)
 
     ctx = _ctx(_runtime(tmp_path), collector=_NoVolume(), now=_kst(SESSION, "20:11"))
     unit = JobUnit(source="dbsec_series_chart", natural_key=SESSION.isoformat(),
@@ -180,4 +180,4 @@ def test_etf_row_without_volume_keeps_session_pending_and_logs_reason(tmp_path: 
         assert list(_job().fetch(ctx, (unit,))) == []
     assert "status=incomplete" in caplog.text
     assert "code=251340" in caplog.text
-    assert "missing=CntgVol" in caplog.text
+    assert "missing=AcmlVol" in caplog.text
