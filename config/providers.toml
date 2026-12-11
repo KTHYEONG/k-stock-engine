@@ -71,6 +71,10 @@ token_expiry_margin_seconds = 180.0
 daily_limit = 10000
 # LS business-level "try later" response codes (rsp_cd exact match); anything else is terminal.
 retryable_rsp_codes = ["IGW00201"]
+# Evening evidence snapshot (t8436 master, t8407 quotes): after the 18:00 after-hours close.
+quote_final_time_kst = "18:10"
+# t8407 per-call ticker cap (vendor limit 50).
+quote_batch = 50
 
 [dbsec]
 app_key_env = "DB_APP_KEY"

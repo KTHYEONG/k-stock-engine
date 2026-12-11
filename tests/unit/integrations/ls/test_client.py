@@ -643,3 +643,111 @@ def test_slot_rejects_unbounded_lock_wait(tmp_path, bound) -> None:
 
     with pytest.raises(ValueError, match="lock_timeout_seconds"):
         AdmissionSlot(tmp_path, "ls", "key", lock_timeout_seconds=bound)
+
+
+def test_t8436_master_request_shape(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    master_rows = [{"shcode": "005930", "gubun": "1", "etfgubun": "0", "recprice": "70000"}]
+    transport = _FakeTransport(
+        lambda endpoint, body: _FakeResponse({"rsp_cd": "00000", "t8436OutBlock": master_rows})
+    )
+    client = _client(tmp_path, transport=transport)
+
+    rows = client.inquire_stock_master()
+
+    endpoint, body, headers = transport.calls[0]
+    assert endpoint == "/stock/etc"
+    assert body == {"t8436InBlock": {"gubun": "0"}, "tr_cd": "t8436"}
+    assert headers["tr_cd"] == "t8436"
+    assert rows == tuple(master_rows)
+
+
+def test_t8436_missing_block_is_terminal(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from src.integrations.errors import ProviderTerminalError
+
+    transport = _FakeTransport(lambda endpoint, body: _FakeResponse({"rsp_cd": "00000"}))
+    client = _client(tmp_path, transport=transport)
+
+    with pytest.raises(ProviderTerminalError):
+        client.inquire_stock_master()
+
+
+def test_t8407_concatenates_and_counts(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    quote_rows = [{"shcode": "000020", "volume": "1", "value": "2"}, {"shcode": "660", "volume": "3", "value": "4"}]
+    transport = _FakeTransport(
+        lambda endpoint, body: _FakeResponse({"rsp_cd": "00000", "t8407OutBlock1": quote_rows})
+    )
+    client = _client(tmp_path, transport=transport)
+
+    rows = client.inquire_multi_quote(["000020", "000660"])
+
+    endpoint, body, _ = transport.calls[0]
+    assert endpoint == "/stock/market-data"
+    assert body["t8407InBlock"] == {"nrec": 2, "shcode": "000020000660"}
+    assert body["tr_cd"] == "t8407"
+    assert len(rows) == 2
+
+
+def test_t8407_rejects_51_or_bad_ticker(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    transport = _FakeTransport(lambda endpoint, body: _FakeResponse({"rsp_cd": "00000", "t8407OutBlock1": []}))
+    client = _client(tmp_path, transport=transport)
+
+    with pytest.raises(ValueError, match=r"t8407 takes 1\.\.50 tickers"):
+        client.inquire_multi_quote([f"{index:06d}" for index in range(51)])
+    with pytest.raises(ValueError, match=r"t8407 takes 1\.\.50 tickers"):
+        client.inquire_multi_quote([])
+    with pytest.raises(ValueError, match="6 characters"):
+        client.inquire_multi_quote(["00002"])
+    assert transport.calls == []
+
+
+def test_retryable_rsp_code_maps_to_retryable_error_for_quotes(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from src.integrations.errors import ProviderRetryableError
+
+    transport = _FakeTransport(lambda endpoint, body: _FakeResponse({"rsp_cd": "IGW00201"}))
+    client = _client(tmp_path, transport=transport)
+
+    with pytest.raises(ProviderRetryableError):
+        client.inquire_multi_quote(["005930"])
+
+
+def test_quote_request_invalid_json_is_retryable(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from src.integrations.errors import ProviderRetryableError
+
+    transport = _FakeTransport(lambda endpoint, body: _FakeResponse(json_error=True))
+    client = _client(tmp_path, transport=transport)
+
+    with pytest.raises(ProviderRetryableError, match="invalid JSON"):
+        client.inquire_stock_master()
+
+
+def test_quote_request_non_object_response_is_terminal(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from src.integrations.errors import ProviderTerminalError
+
+    transport = _FakeTransport(lambda endpoint, body: _FakeResponse(["not", "an", "object"]))
+    client = _client(tmp_path, transport=transport)
+
+    with pytest.raises(ProviderTerminalError, match="must be an object"):
+        client.inquire_multi_quote(["005930"])
+
+
+def test_quote_request_unknown_rsp_code_is_terminal(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from src.integrations.errors import ProviderTerminalError
+
+    transport = _FakeTransport(lambda endpoint, body: _FakeResponse({"rsp_cd": "IGW99999"}))
+    client = _client(tmp_path, transport=transport)
+
+    with pytest.raises(ProviderTerminalError, match="IGW99999"):
+        client.inquire_stock_master()
+
+
+def test_quote_request_pacing_oserror_is_retryable(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from src.integrations.errors import ProviderRetryableError
+
+    class _BrokenTransport(_FakeTransport):
+        def post(self, endpoint, json_body, *, headers=None, classify=None):  # type: ignore[no-untyped-def]
+            raise OSError("socket closed")
+
+    client = _client(tmp_path, transport=_BrokenTransport(lambda endpoint, body: _FakeResponse({})))
+
+    with pytest.raises(ProviderRetryableError, match="pacing failed"):
+        client.inquire_multi_quote(["005930"])

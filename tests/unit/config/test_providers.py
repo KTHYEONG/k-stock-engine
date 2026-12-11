@@ -385,6 +385,8 @@ def test_blank_env_names_are_rejected() -> None:
             token_lock_timeout_seconds=30.0,
             token_expiry_margin_seconds=180.0,
             daily_limit=10000,
+            quote_final_time_kst="18:10",
+            quote_batch=50,
         )
 
 
@@ -708,6 +710,26 @@ def test_ls_policy_rejects_local_min_interval() -> None:
     values["min_interval_seconds"] = 1.05
     with pytest.raises(pydantic.ValidationError):
         LsPolicy.model_validate(values)
+
+
+def test_ls_quote_policy_loads_from_repo_toml() -> None:
+    provider = _policy()
+
+    assert provider.ls.quote_final_time_kst == "18:10"
+    assert provider.ls.quote_batch == 50
+
+
+def test_ls_policy_rejects_bad_quote_time_and_batch_over_cap() -> None:
+    import pydantic
+    import pytest
+
+    from src.config.providers import LsPolicy
+
+    for field, bad in (("quote_final_time_kst", "25:00"), ("quote_final_time_kst", "1810"), ("quote_batch", 51)):
+        values = _policy().ls.model_dump()
+        values[field] = bad
+        with pytest.raises(pydantic.ValidationError):
+            LsPolicy.model_validate(values)
 
 
 def test_broker_env_names_non_blank() -> None:

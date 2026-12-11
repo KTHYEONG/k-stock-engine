@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final
@@ -38,6 +38,9 @@ _PROVIDER = "LS"
 _BASE_URL = "https://openapi.ls-sec.co.kr:8080"
 _TOKEN_ENDPOINT = "oauth2/token"  # noqa: S105 - URL path, not a credential
 _TREND_ENDPOINT = "stock/frgr-itt"
+_MASTER_ENDPOINT = "/stock/etc"
+_QUOTE_ENDPOINT = "/stock/market-data"
+LS_MULTI_QUOTE_MAX: Final = 50
 _TIMEOUT_SECONDS: Final = 15.0
 _TOKEN_TIMEOUT_SECONDS: Final = 10.0
 _MAX_HTTP_ATTEMPTS: Final = 3
@@ -250,6 +253,90 @@ class LsClient:
                 f"LS t1702 t1702OutBlock1 missing or not a list for {_TREND_ENDPOINT}",
                 provider=_PROVIDER,
                 endpoint=_TREND_ENDPOINT,
+            )
+        return tuple(dict(row) for row in rows if isinstance(row, dict))
+
+    def inquire_stock_master(self) -> tuple[dict[str, Any], ...]:
+        """Return the full listing (KOSPI and KOSDAQ, ETFs included) with exchange base prices (t8436)."""
+        return self._request_block(
+            tr_cd="t8436",
+            endpoint=_MASTER_ENDPOINT,
+            body={"t8436InBlock": {"gubun": "0"}, "tr_cd": "t8436"},
+            block="t8436OutBlock",
+        )
+
+    def inquire_multi_quote(self, tickers: Sequence[str]) -> tuple[dict[str, Any], ...]:
+        """Return full-day quotes for up to ``LS_MULTI_QUOTE_MAX`` six-character tickers in one call (t8407)."""
+        count = len(tickers)
+        if not 1 <= count <= LS_MULTI_QUOTE_MAX:
+            raise ValueError(f"t8407 takes 1..{LS_MULTI_QUOTE_MAX} tickers, got {count}")
+        if any(len(ticker) != 6 for ticker in tickers):
+            raise ValueError("t8407 tickers must be 6 characters")
+        return self._request_block(
+            tr_cd="t8407",
+            endpoint=_QUOTE_ENDPOINT,
+            body={"t8407InBlock": {"nrec": count, "shcode": "".join(tickers)}, "tr_cd": "t8407"},
+            block="t8407OutBlock1",
+        )
+
+    def _request_block(
+        self, *, tr_cd: str, endpoint: str, body: dict[str, Any], block: str
+    ) -> tuple[dict[str, Any], ...]:
+        token = self.ensure_token()
+        headers = {
+            "content-type": "application/json; charset=utf-8",
+            "authorization": f"Bearer {token}",
+            "tr_cd": tr_cd,
+            "tr_cont": "N",
+            "tr_cont_key": "",
+        }
+        parsed: list[dict[str, Any]] = []
+
+        def _classify(response: requests.Response) -> None:
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise ProviderRetryableError(
+                    f"LS {tr_cd} returned invalid JSON for {endpoint}",
+                    provider=_PROVIDER,
+                    endpoint=endpoint,
+                ) from exc
+            if not isinstance(data, Mapping):
+                raise ProviderTerminalError(
+                    f"LS {tr_cd} response must be an object for {endpoint}",
+                    provider=_PROVIDER,
+                    endpoint=endpoint,
+                )
+            rsp_cd = str(data.get("rsp_cd", "")).strip()
+            if rsp_cd == _SUCCESS_RSP_CD:
+                parsed.append(dict(data))
+                return
+            if rsp_cd in self._retryable_codes:
+                raise ProviderRetryableError(
+                    f"LS {tr_cd} throttled ({rsp_cd}); certification blocked",
+                    provider=_PROVIDER,
+                    endpoint=endpoint,
+                )
+            raise ProviderTerminalError(
+                f"LS {tr_cd} non-success rsp_cd {rsp_cd!r}; certification blocked",
+                provider=_PROVIDER,
+                endpoint=endpoint,
+            )
+
+        try:
+            self._transport.post(endpoint, body, headers=headers, classify=_classify)
+        except OSError as exc:
+            raise ProviderRetryableError(
+                f"LS {tr_cd} pacing failed for {endpoint}",
+                provider=_PROVIDER,
+                endpoint=endpoint,
+            ) from exc
+        rows = parsed[0].get(block)
+        if not isinstance(rows, list):
+            raise ProviderTerminalError(
+                f"LS {tr_cd} {block} missing or not a list for {endpoint}",
+                provider=_PROVIDER,
+                endpoint=endpoint,
             )
         return tuple(dict(row) for row in rows if isinstance(row, dict))
 

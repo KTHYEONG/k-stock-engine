@@ -39,7 +39,9 @@ __all__ = [
     "KRX_HEDGE_SERIES_SOURCE",
     "KRX_SECURITY_MASTER_SOURCE",
     "KRX_TREND_SERIES_SOURCE",
+    "LS_DAILY_QUOTE_SOURCE",
     "LS_FLOW_SOURCE",
+    "LS_QUOTE_MASTER_SOURCE",
     "SOURCE_CONTRACTS",
     "CoverageShape",
     "EnvelopeFormat",
@@ -73,6 +75,8 @@ KIND_NOTICE_DOCUMENT_SOURCE = "kind_notice_documents"
 DBSEC_TICKER_MASTER_SOURCE = "dbsec_ticker_master"
 DBSEC_DAILY_CHART_SOURCE = "dbsec_daily_chart"
 DBSEC_CLOSING_BAR_SOURCE = "dbsec_closing_bar"
+LS_QUOTE_MASTER_SOURCE = "ls_quote_master"
+LS_DAILY_QUOTE_SOURCE = "ls_daily_quote"
 
 _CANONICAL_SEPARATORS = (",", ":")
 _IDENTITY_FIELDS = ("envelope", "provider", "endpoint")
@@ -365,6 +369,26 @@ SOURCE_CONTRACTS: Final[Mapping[str, SourceContract]] = {
             coverage=CoverageShape.KEYED,
             row_fields=frozenset({"Date", "Hour", "Oprc", "Hprc", "Lprc", "Prpr", "CntgVol"}),
             query_fields=frozenset({"ticker", "session", "bar_count", "row_filter"}),
+        ),
+        SourceContract(
+            source=LS_QUOTE_MASTER_SOURCE,
+            kind=EvidenceKind.SECURITY_MASTER,
+            provider="LS",
+            endpoints=frozenset({"t8436"}),
+            envelope=EnvelopeFormat.RAW_ROWS_V1,
+            coverage=CoverageShape.KEYED,
+            row_fields=frozenset({"shcode", "gubun", "etfgubun", "recprice"}),
+            query_fields=frozenset({"gubun", "session"}),
+        ),
+        SourceContract(
+            source=LS_DAILY_QUOTE_SOURCE,
+            kind=EvidenceKind.DAILY_MARKET,
+            provider="LS",
+            endpoints=frozenset({"t8407"}),
+            envelope=EnvelopeFormat.RAW_ROWS_V1,
+            coverage=CoverageShape.KEYED,
+            row_fields=frozenset({"shcode", "volume", "value"}),
+            query_fields=frozenset({"session", "batches", "tickers_sha256"}),
         ),
     )
 }

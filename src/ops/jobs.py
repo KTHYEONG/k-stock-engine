@@ -97,7 +97,13 @@ KRX_COLLECT_STEPS: Final[frozenset[str]] = frozenset(
     }
 )
 DBSEC_COLLECT_STEPS: Final[frozenset[str]] = frozenset(
-    {"dbsec_ticker_master", "dbsec_daily_chart", "dbsec_closing_bar"}
+    {
+        "dbsec_ticker_master",
+        "dbsec_daily_chart",
+        "dbsec_closing_bar",
+        "ls_quote_master",
+        "ls_daily_quote",
+    }
 )
 MORNING_RELAY_JOBS: Final[tuple[str, ...]] = ("kind_notice_search", "kind_notice_documents")
 POLL_INTERVAL_S: Final = 60.0

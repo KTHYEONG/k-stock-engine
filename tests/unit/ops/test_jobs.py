@@ -1378,6 +1378,36 @@ def test_collect_eve_required_block_exit_one(
     assert event["reason"] == "blocked on kis_investor_flow"
     assert event["metrics"] == {"blocking_job": "kis_investor_flow", "degraded_jobs": list(degraded)}
 
+def test_collect_dbsec_includes_ls_steps() -> None:
+    from src.ops.jobs import DBSEC_COLLECT_STEPS
+
+    assert {"ls_quote_master", "ls_daily_quote"} <= DBSEC_COLLECT_STEPS
+
+
+def test_collect_dbsec_degrades_on_failed_ls_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json as _json
+
+    from src.ops.jobs import collect_dbsec
+
+    _trading(monkeypatch, True)
+
+    def _failed(ctx: object, *, dry_run: bool, emit: object, steps: tuple) -> SimpleNamespace:
+        return SimpleNamespace(
+            steps=(
+                SimpleNamespace(job="dbsec_closing_bar", status="complete", done=2, pending_left=0, requests_used=2),
+                SimpleNamespace(job="ls_quote_master", status="complete", done=1, pending_left=0, requests_used=1),
+                SimpleNamespace(job="ls_daily_quote", status="failed", done=0, pending_left=1, requests_used=0),
+            ),
+        )
+
+    monkeypatch.setattr("src.data.pipeline_graph.run_collection_jobs", _failed)
+
+    assert collect_dbsec(tmp_path, today=DAY, now=_morning_now()) == 0
+
+    assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_dbsec": "DEGRADED"}
+    event = _json.loads((tmp_path / "ops/events/2026-10/2026-10-08.jsonl").read_text())
+    assert "incomplete:ls_daily_quote=failed" in event["reason"]
+
 
 def test_industry_snapshot_is_scheduled_in_the_evening_only() -> None:
     from src.data.pipeline_graph import OPTIONAL_COLLECTION_JOBS
@@ -1710,7 +1740,9 @@ def test_collect_dbsec_runs_only_dbsec_steps(tmp_path: Path, monkeypatch: pytest
     assert collect_dbsec(tmp_path, today=DAY, now=_morning_now()) == 0
 
     expected = [name for name, _ in _default_collection_steps() if name in DBSEC_COLLECT_STEPS]
-    assert seen == expected == ["dbsec_ticker_master", "dbsec_daily_chart", "dbsec_closing_bar"]
+    assert seen == expected == [
+        "dbsec_ticker_master", "dbsec_daily_chart", "dbsec_closing_bar", "ls_quote_master", "ls_daily_quote",
+    ]
     assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_dbsec": "OK"}
 
 

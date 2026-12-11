@@ -200,6 +200,8 @@ OPTIONAL_COLLECTION_JOBS: Final[frozenset[str]] = frozenset({
     "dbsec_ticker_master",
     "dbsec_daily_chart",
     "dbsec_closing_bar",
+    "ls_quote_master",
+    "ls_daily_quote",
 })
 
 
@@ -1504,6 +1506,39 @@ def _run_dbsec_collection_step(
     )
 
 
+def _run_ls_quote_collection_step(
+    ctx: RefreshContext, job_name: str, *, dry_run: bool, emit: Callable[[Mapping[str, object]], None]
+) -> CollectionStepReport:
+    """Run one LS evening evidence job (listing or daily quotes) without duplicating runner wiring."""
+    from src.config import load_provider_policy, load_runtime_config
+    from src.data.jobs.ls_quotes import LS_QUOTE_CHUNK_UNITS, build_ls_quote_job_context, resolve_ls_quote_job
+    from src.data.jobs.runner import run_job
+    from src.integrations.ls.client import build_scoped_ls_client
+    from src.integrations.quota import ProviderQuotaStateStore
+
+    runtime_config = load_runtime_config()
+    provider = load_provider_policy(runtime_config)
+    collector = None
+    if not dry_run:  # pragma: no cover - live provider path
+        collector = build_scoped_ls_client(
+            policy=provider.ls,
+            quota_store=ProviderQuotaStateStore(ctx.runtime.workspace.state_root / "quota"),
+        )
+    job_ctx = build_ls_quote_job_context(runtime=ctx.runtime, provider=provider, collector=collector)
+    report = run_job(
+        resolve_ls_quote_job(job_name),
+        job_ctx,
+        chunk_size=LS_QUOTE_CHUNK_UNITS,
+        max_chunks=None,
+        dry_run=dry_run,
+        emit=emit,
+    )
+    return CollectionStepReport(
+        job=job_name, status=report.status, done=report.done,
+        pending_left=report.pending_left, requests_used=report.requests_used,
+    )
+
+
 def _run_kind_collection_step(
     ctx: RefreshContext, job_name: str, *, dry_run: bool, emit: Callable[[Mapping[str, object]], None]
 ) -> CollectionStepReport:
@@ -1812,6 +1847,18 @@ def _default_collection_steps() -> tuple[CollectionStep, ...]:
             "dbsec_closing_bar",
             lambda ctx, *, dry_run, emit: _run_dbsec_collection_step(
                 ctx, "dbsec_closing_bar", dry_run=dry_run, emit=emit
+            ),
+        ),
+        (
+            "ls_quote_master",
+            lambda ctx, *, dry_run, emit: _run_ls_quote_collection_step(
+                ctx, "ls_quote_master", dry_run=dry_run, emit=emit
+            ),
+        ),
+        (
+            "ls_daily_quote",
+            lambda ctx, *, dry_run, emit: _run_ls_quote_collection_step(
+                ctx, "ls_daily_quote", dry_run=dry_run, emit=emit
             ),
         ),
     )

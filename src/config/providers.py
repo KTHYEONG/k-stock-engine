@@ -5,7 +5,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveFloat, PositiveInt, field_validator, model_validator
 
@@ -298,6 +298,9 @@ class KrxPolicy(BaseModel):
         return value
 
 
+_LS_MULTI_QUOTE_CAP: Final = 50
+
+
 class LsPolicy(BaseModel):
     """LS credential env names and throughput policy."""
 
@@ -312,6 +315,8 @@ class LsPolicy(BaseModel):
     token_expiry_margin_seconds: PositiveFloat
     daily_limit: PositiveInt
     retryable_rsp_codes: tuple[str, ...] = ()
+    quote_final_time_kst: str
+    quote_batch: PositiveInt
 
     @field_validator("app_key_env", "app_secret_env", "broker_dir_env")
     @classmethod
@@ -319,6 +324,20 @@ class LsPolicy(BaseModel):
         if not value.strip():
             raise ValueError("LS env names must be non-empty")
         return value
+
+    @field_validator("quote_final_time_kst")
+    @classmethod
+    def _check_hhmm(cls, value: str) -> str:
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(value)):
+            raise ValueError(f"invalid KST time {value!r}: expected HH:MM")
+        return str(value)
+
+    @field_validator("quote_batch")
+    @classmethod
+    def _check_quote_batch(cls, value: int) -> int:
+        if int(value) > _LS_MULTI_QUOTE_CAP:
+            raise ValueError(f"quote_batch {value!r} exceeds the t8407 cap {_LS_MULTI_QUOTE_CAP}")
+        return int(value)
 
 
 class DbsecPolicy(BaseModel):
