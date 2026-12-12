@@ -1330,29 +1330,18 @@ def test_empty_flow_frame_yields_nan_arrays() -> None:
 
 def test_panel_float_columns_read_real_parquet_partitions(tmp_path: Path) -> None:
     """Market cap, trading value and listed shares come from the panel parquet, not the dense loader."""
-    import hashlib
-    import json
+    from tests.fixtures import publish_fixture_dataset
 
     sessions = _sessions(2)
     ids = [INST, INST2]
-    dataset = tmp_path / "market_panel_x"
     rows = [
         {"session": sessions[0], "instrument_id": INST, "trading_value": 10, "market_cap": 1000, "listed_shares": 7},
         {"session": sessions[1], "instrument_id": INST, "trading_value": 20, "market_cap": 2000, "listed_shares": 7},
         {"session": sessions[1], "instrument_id": INST2, "trading_value": 30, "market_cap": None, "listed_shares": 9},
     ]
-    part = dataset / "year=2020" / "part.parquet"
-    part.parent.mkdir(parents=True)
-    frame = pl.DataFrame(rows)
-    frame.write_parquet(part)
-    (dataset / "manifest.json").write_text(
-        json.dumps(
-            {"dataset_id": dataset.name, "partitions": [{
-                "year": 2020, "path": "year=2020/part.parquet", "row_count": frame.height,
-                "parquet_sha256": hashlib.sha256(part.read_bytes()).hexdigest()}]},
-        ),
-        encoding="utf-8",
-    )
+    dataset = publish_fixture_dataset(
+        tmp_path, "market_panel", {"year=2020/part.parquet": pl.DataFrame(rows)}, layer="gold", label="x"
+    ).path
 
     out = cube_mod._panel_float_columns(dataset, ("market_cap", "trading_value"), sessions, ids)
 

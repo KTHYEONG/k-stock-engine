@@ -20,6 +20,7 @@ from src.backtest.events import build_engine_events
 from src.backtest.execution import ExecutionConfig, ExecutionScenario
 from src.backtest.market import MarketArrays, load_market_arrays
 from src.core.market_rules import KrxMarketRules, load_krx_market_rules
+from tests.fixtures import fixture_dataset_dir
 from tests.unit.backtest.test_events import _div_frame, _div_row, _exit_row, _write_exits
 from tests.unit.backtest.test_market import _mrow, _write_panel
 
@@ -56,7 +57,7 @@ def _arrays(tmp_path: Path, name: str, rows: list[dict[str, Any]]) -> MarketArra
 
 
 def _panel_dir(tmp_path: Path, name: str) -> Path:
-    return tmp_path / "gold" / name
+    return fixture_dataset_dir(tmp_path / "gold", "market_panel", layer="gold", label=name)
 
 
 def _costs(commission: str = "0.00015", impact_k: float = 0.5, withholding: str = "0") -> CostConfig:

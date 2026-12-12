@@ -210,7 +210,8 @@ def test_append_is_idempotent(tmp_path: Path) -> None:
 
 def test_history_change_detected_not_overwritten(tmp_path: Path) -> None:
     from src.research.shadow import ShadowHistoryChanged, append_shadow, run_shadow
-    from tests.fixtures.synthetic_panel import synthetic_panel_row, write_synthetic_panel
+    from tests.fixtures import fixture_dataset_dir
+    from tests.fixtures.synthetic_panel import rewrite_synthetic_panel, synthetic_panel_row
 
     sessions = _sessions()
     pipe = _pipe(tmp_path, sessions)
@@ -223,7 +224,9 @@ def test_history_change_detected_not_overwritten(tmp_path: Path) -> None:
     for row in rows:
         if row["session"] == drift and row["instrument_id"] == INSTRS[1]:
             row["close"] = 20000
-    write_synthetic_panel(tmp_path / "gold", "market_panel_test", rows)
+    rewrite_synthetic_panel(
+        fixture_dataset_dir(tmp_path / "gold", "market_panel", layer="gold", label="market_panel_test"), rows
+    )
     changed = run_shadow(pipe, _spec(), chain, capital_krw=CAPITAL)
     with pytest.raises(ShadowHistoryChanged):
         append_shadow(tmp_path / "shadow", changed, variant="official")

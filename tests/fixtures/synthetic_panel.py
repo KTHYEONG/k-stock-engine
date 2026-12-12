@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,6 +11,7 @@ import polars as pl
 from numpy.typing import NDArray
 
 from src.research.cube import ResearchCube
+from tests.fixtures import publish_fixture_dataset, write_fixture_partition
 
 _PANEL_SCHEMA: dict[str, Any] = {
     "session": pl.Date,
@@ -73,34 +72,28 @@ def synthetic_panel_row(session: date, instrument_id: str, **overrides: Any) -> 
     return row
 
 
-def write_synthetic_panel(root: Path, name: str, rows: list[dict[str, Any]]) -> Path:
-    """Write a Gold panel directory with a verified manifest."""
-    dataset = Path(root) / name
+def _panel_partitions(rows: list[dict[str, Any]]) -> dict[str, pl.DataFrame]:
     by_year: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         session = row["session"]
         assert isinstance(session, date)
         by_year.setdefault(session.year, []).append(row)
-    partitions: list[dict[str, Any]] = []
-    for year in sorted(by_year):
-        rel = f"year={year}/part.parquet"
-        out_path = dataset / rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        frame = pl.DataFrame(by_year[year], schema=_PANEL_SCHEMA)
-        frame.write_parquet(out_path)
-        partitions.append(
-            {
-                "year": year,
-                "path": rel,
-                "row_count": frame.height,
-                "parquet_sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
-            }
-        )
-    (dataset / "manifest.json").write_text(
-        json.dumps({"dataset_id": name, "partitions": partitions}, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    return dataset
+    return {
+        f"year={year}/part.parquet": pl.DataFrame(by_year[year], schema=_PANEL_SCHEMA) for year in sorted(by_year)
+    }
+
+
+def rewrite_synthetic_panel(panel: Path, rows: list[dict[str, Any]]) -> Path:
+    """Replace the year partitions of a published panel in place, re-sealing its manifest."""
+    for relative_path, frame in _panel_partitions(rows).items():
+        write_fixture_partition(panel, relative_path, frame)
+    return panel
+
+
+def write_synthetic_panel(root: Path, name: str, rows: list[dict[str, Any]]) -> Path:
+    """Publish a current-schema Gold ``market_panel`` dataset; ``name`` only labels its identity."""
+    partitions = _panel_partitions(rows)
+    return publish_fixture_dataset(root, "market_panel", partitions, layer="gold", label=name).path
 
 
 def synthetic_cube(

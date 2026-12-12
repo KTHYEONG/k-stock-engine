@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import date
 from pathlib import Path
@@ -14,6 +13,7 @@ import pytest
 
 from src.backtest.market import MarketArrays, load_market_arrays
 from src.core.pit import PITDataError
+from tests.fixtures import publish_fixture_dataset, write_fixture_partition
 
 DAY0 = date(2020, 1, 6)
 DAY1 = date(2020, 1, 7)
@@ -70,31 +70,17 @@ def _mrow(session: date, instrument_id: str, **overrides: Any) -> dict[str, Any]
     return row
 
 
-def _write_panel(root: Path, name: str, rows: list[dict[str, Any]]) -> Path:
-    dataset = root / name
+def _write_panel(root: Path, name: str, rows: list[dict[str, Any]], schema: dict[str, Any] | None = None) -> Path:
     by_year: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         session = row["session"]
         assert isinstance(session, date)
         by_year.setdefault(session.year, []).append(row)
-    partitions: list[dict[str, Any]] = []
-    for year in sorted(by_year):
-        rel = f"year={year}/part.parquet"
-        out_path = dataset / rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        frame = pl.DataFrame(by_year[year], schema=_PANEL_SCHEMA)
-        frame.write_parquet(out_path)
-        partitions.append({
-            "year": year,
-            "path": rel,
-            "row_count": frame.height,
-            "parquet_sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
-        })
-    (dataset / "manifest.json").write_text(
-        json.dumps({"dataset_id": name, "partitions": partitions}, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    return dataset
+    partitions = {
+        f"year={year}/part.parquet": pl.DataFrame(by_year[year], schema=schema or _PANEL_SCHEMA)
+        for year in sorted(by_year)
+    }
+    return publish_fixture_dataset(root, "market_panel", partitions, layer="gold", label=name).path
 
 
 def _load(panel: Path, cache: Path) -> MarketArrays:
@@ -162,7 +148,7 @@ def test_cache_with_foreign_dataset_id_rebuilt(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
     fresh = load_market_arrays(panel_dir=panel, cache_root=tmp_path / "fresh")
     _load(panel, cache)
-    cache_file = cache / "market_panel_test.npz"
+    cache_file = cache / f"{panel.name}.npz"
     with np.load(str(cache_file), allow_pickle=False) as store:
         payload = {key: store[key] for key in store.files}
     payload["dataset_id"] = np.asarray("market_panel_other")
@@ -227,11 +213,7 @@ def test_unreadable_partition_rejected(tmp_path: Path) -> None:
 def test_missing_column_rejected(tmp_path: Path) -> None:
     panel = _write_panel(tmp_path / "gold", "market_panel_test", [_mrow(DAY0, "KRX:A")])
     frame = pl.read_parquet(panel / "year=2020/part.parquet").drop("close")
-    out_path = panel / "year=2020/part.parquet"
-    frame.write_parquet(out_path)
-    manifest = json.loads((panel / "manifest.json").read_text(encoding="utf-8"))
-    manifest["partitions"][0]["parquet_sha256"] = hashlib.sha256(out_path.read_bytes()).hexdigest()
-    (panel / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+    write_fixture_partition(panel, "year=2020/part.parquet", frame)
     with pytest.raises(PITDataError):
         _load(panel, tmp_path / "cache")
 
@@ -243,27 +225,18 @@ def test_corrupt_cache_rebuilt(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
     fresh = load_market_arrays(panel_dir=panel, cache_root=tmp_path / "fresh")
     _load(panel, cache)
-    (cache / "market_panel_test.npz").write_bytes(b"not a zip file")
+    (cache / f"{panel.name}.npz").write_bytes(b"not a zip file")
     rebuilt = _load(panel, cache)
     _assert_equal(fresh, rebuilt)
 
 
 def test_market_panel_with_only_exit_partition_is_rejected(tmp_path: Path) -> None:
-    panel = tmp_path / "gold" / "market_panel_test"
-    panel.mkdir(parents=True)
-    exit_path = panel / "instrument_exits.parquet"
-    pl.DataFrame(
+    exits = pl.DataFrame(
         {"instrument_id": ["KRX:A"], "last_session": [DAY0], "last_close": [100], "exit_kind": ["traded_exit"]}
-    ).write_parquet(exit_path)
-    (panel / "manifest.json").write_text(
-        json.dumps(
-            {
-                "dataset_id": panel.name,
-                "partitions": [{"path": exit_path.name, "parquet_sha256": hashlib.sha256(exit_path.read_bytes()).hexdigest()}],
-            }
-        ),
-        encoding="utf-8",
     )
+    panel = publish_fixture_dataset(
+        tmp_path / "gold", "market_panel", {"instrument_exits.parquet": exits}, layer="gold", label="exit_only"
+    ).path
 
     with pytest.raises(PITDataError, match="no dense partitions"):
         _load(panel, tmp_path / "cache")
@@ -278,7 +251,7 @@ def test_cache_shape_and_checksum_failures_rebuild_from_source(tmp_path: Path) -
     for index, mutation in enumerate(("field_shape", "market_shape", "checksum")):
         cache = tmp_path / f"cache-{index}"
         load_market_arrays(panel_dir=panel, cache_root=cache)
-        cache_file = cache / "market_panel_test.npz"
+        cache_file = cache / f"{panel.name}.npz"
         with np.load(cache_file, allow_pickle=False) as store:
             payload = {key: store[key] for key in store.files}
         if mutation == "field_shape":
@@ -293,35 +266,10 @@ def test_cache_shape_and_checksum_failures_rebuild_from_source(tmp_path: Path) -
 
 
 def test_load_market_arrays_defaults_missing_entry_blocked(tmp_path: Path) -> None:
-    import hashlib as _hashlib
-    import json as _json
-
-    dataset = tmp_path / "gold" / "market_panel_legacy"
     rows = [_mrow(DAY0, "KRX:A"), _mrow(DAY1, "KRX:A")]
     legacy = [{key: value for key, value in row.items() if key != "entry_blocked"} for row in rows]
     legacy_schema = {key: value for key, value in _PANEL_SCHEMA.items() if key != "entry_blocked"}
-    by_year: dict[int, list[dict[str, object]]] = {}
-    for row in legacy:
-        session = row["session"]
-        assert isinstance(session, date)
-        by_year.setdefault(session.year, []).append(row)
-    partitions = []
-    for year in sorted(by_year):
-        rel = f"year={year}/part.parquet"
-        out_path = dataset / rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        frame = pl.DataFrame(by_year[year], schema=legacy_schema)
-        frame.write_parquet(out_path)
-        partitions.append({
-            "year": year,
-            "path": rel,
-            "row_count": frame.height,
-            "parquet_sha256": _hashlib.sha256(out_path.read_bytes()).hexdigest(),
-        })
-    (dataset / "manifest.json").write_text(
-        _json.dumps({"dataset_id": "market_panel_legacy", "partitions": partitions}, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    dataset = _write_panel(tmp_path / "gold", "market_panel_legacy", legacy, schema=legacy_schema)
     arrays = _load(dataset, tmp_path / "cache")
     assert "entry_blocked" in arrays.bool_fields
     assert arrays.bool_fields["entry_blocked"].tolist() == [[False], [False]]

@@ -69,24 +69,14 @@ def _json_blob(
 def _seed_legacy_receipts(
     bronze_root: Path, rows: list[tuple[str, str, str, str, str, str | None]]
 ) -> None:
-    """Seed a v1 catalog: (source, natural_key, content_hash, status, payload_rel, retrieved_at)."""
+    """Seed receipts into a current-schema catalog: (source, natural_key, content_hash, status, payload_rel, retrieved_at)."""
     database = bronze_root / "catalog" / "catalog.sqlite3"
     database.parent.mkdir(parents=True, exist_ok=True)
     if database.exists():
         database.unlink()
     connection = sqlite3.connect(database)
     try:
-        connection.execute(
-            "CREATE TABLE catalog_metadata(singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
-            "schema_version INTEGER NOT NULL, sequence INTEGER NOT NULL, row_count INTEGER NOT NULL) WITHOUT ROWID"
-        )
-        connection.execute(
-            "CREATE TABLE receipts(source TEXT NOT NULL, natural_key TEXT NOT NULL, as_of TEXT, "
-            "fiscal_period TEXT, status TEXT NOT NULL, content_hash TEXT NOT NULL, "
-            "retrieved_at TEXT NOT NULL, payload_path TEXT NOT NULL, "
-            "PRIMARY KEY (source, natural_key)) WITHOUT ROWID"
-        )
-        connection.execute("CREATE INDEX idx_receipts_source_status ON receipts(source, status)")
+        ReceiptCatalog(bronze_root / "catalog")._create_schema(connection)
         for source, natural_key, content_hash, status, payload_rel, moment in rows:
             connection.execute(
                 "INSERT INTO receipts(source, natural_key, as_of, fiscal_period, status, "
@@ -97,7 +87,7 @@ def _seed_legacy_receipts(
                 ),
             )
         connection.execute(
-            "INSERT INTO catalog_metadata(singleton, schema_version, sequence, row_count) VALUES (1, 1, 0, ?)",
+            "UPDATE catalog_metadata SET row_count = ? WHERE singleton = 1",
             (len(rows),),
         )
         connection.commit()
