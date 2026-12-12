@@ -13,12 +13,19 @@ immutable = true
 exclude = ["catalog/*", "_packs/*"]
 segment_mib = 128
 
-# SQLite catalogs change on every collection; they are snapshotted through the SQLite backup API.
+# SQLite catalogs change on every collection. Since 2026-12-12 they ship as an incremental export (docs:
+# src/data/catalog_export.py): `<db>.base` is a full snapshot retaken every `rebase_days` (or when the delta
+# outgrows `rebase_delta_ratio` of it, or the schema changes) and `<db>.delta.jsonl` holds the rows changed since.
+# Restore with `tools/devops/lake_backup.py restore-catalog --source bronze_catalog --dest DIR`. Remote states
+# before 2026-12-12 hold the whole database as `catalog.sqlite3` (plain `restore --pattern 'catalog.sqlite3'`).
 [[source]]
 name = "bronze_catalog"
 daily = true
-root = "data/bronze/kr_swing_2019_v1/catalog"
-exclude = ["*-wal", "*-shm"]
+root = "data/state/lake_export/bronze_catalog"
+export_from = "data/bronze/kr_swing_2019_v1/catalog"
+rebase_days = 7
+rebase_delta_ratio = 0.25
+exclude = ["*.tmp"]
 
 # Registry, champion history, quota ledgers and fact quarantine; rebuildable caches are left out.
 # cache/parse_*.sqlite and cache/daily_admin_flags.parquet are keyed by Bronze content hash and refilled by the next

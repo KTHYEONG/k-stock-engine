@@ -387,3 +387,71 @@ def test_no_weak_ssh_options_in_tools() -> None:
         data = path.read_bytes()
         assert b"StrictHostKeyChecking=no" not in data, path
         assert b"UserKnownHostsFile=/dev/null" not in data, path
+
+
+def _catalog_rows(path: Path) -> list[tuple[object, ...]]:
+    import sqlite3
+
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return sorted(conn.execute("SELECT * FROM receipts").fetchall())
+    finally:
+        conn.close()
+
+
+def test_catalog_push_ships_export_and_restore_catalog_reassembles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    root = tmp_path / "data"
+    live = root / "bronze" / "catalog"
+    live.mkdir(parents=True)
+    conn = sqlite3.connect(live / "catalog.sqlite3")
+    with conn:
+        conn.execute("CREATE TABLE receipts (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID")
+        conn.executemany("INSERT INTO receipts VALUES (?, ?)", [(f"k{i}", "a") for i in range(50)])
+    config = tmp_path / "backup.toml"
+    config.write_text(
+        'remote = "unused"\n[[source]]\nname="bronze_catalog"\nroot="data/state/lake_export/bronze_catalog"\n'
+        'export_from="data/bronze/catalog"\nrebase_days=7\nrebase_delta_ratio=0.25\nexclude=["*.tmp"]\n'
+    )
+    store = tmp_path / "remote"
+    status = root / "state" / "status.json"
+    push_argv = ["lake_backup", "push", "--config", str(config), "--data-root", str(root),
+                 "--status", str(status), "--store-dir", str(store), "--no-lock"]
+    monkeypatch.setattr(sys, "argv", push_argv)
+    assert backup_tool.main() == 0
+    with conn:
+        conn.execute("UPDATE receipts SET v = 'b' WHERE k = 'k1'")
+        conn.execute("DELETE FROM receipts WHERE k = 'k2'")
+        conn.execute("INSERT INTO receipts VALUES ('new', 'c')")
+    conn.close()
+    assert backup_tool.main() == 0
+    pushed = json.loads(status.read_text())["sources"]["bronze_catalog"]
+    assert pushed["stored"] == 1  # only the delta changed; the base is not re-archived
+    dest = tmp_path / "restored"
+    monkeypatch.setattr(sys, "argv", ["lake_backup", "restore-catalog", "--config", str(config), "--source",
+                                     "bronze_catalog", "--data-root", str(root), "--store-dir", str(store),
+                                     "--dest", str(dest), "--no-lock"])
+    assert backup_tool.main() == 0
+    assert _catalog_rows(dest / "catalog.sqlite3") == _catalog_rows(live / "catalog.sqlite3")
+    assert sorted(path.name for path in dest.iterdir()) == ["catalog.sqlite3"]
+
+
+def test_restore_catalog_requires_an_export_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "backup.toml"
+    config.write_text('remote="unused"\n[[source]]\nname="bronze"\nroot="data/bronze"\n')
+    monkeypatch.setattr(sys, "argv", ["lake_backup", "restore-catalog", "--config", str(config), "--source",
+                                     "bronze", "--dest", str(tmp_path / "d"), "--no-lock"])
+    with pytest.raises(SystemExit, match="export_from"):
+        backup_tool.main()
+
+
+def test_repo_catalog_source_is_exported_and_kept_daily() -> None:
+    config = tomllib.loads((REPO / "config" / "data" / "lake_backup.toml").read_text(encoding="utf-8"))
+    (row,) = [row for row in config["source"] if row["name"] == "bronze_catalog"]
+    assert row["daily"] is True
+    assert row["export_from"] == "data/bronze/kr_swing_2019_v1/catalog"
+    assert not row["root"].startswith("data/bronze/")
+    assert (row["rebase_days"], row["rebase_delta_ratio"]) == (7, 0.25)

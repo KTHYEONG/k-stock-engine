@@ -5,10 +5,15 @@ Usage:
   uv run python tools/devops/lake_backup.py verify [--source NAME ...]
   uv run python tools/devops/lake_backup.py restore --source NAME --dest DIR [--pattern GLOB ...] [--at N|ISO]
   uv run python tools/devops/lake_backup.py gc [--source NAME ...] [--keep-daily 14] [--keep-monthly 12] [--apply]
+  uv run python tools/devops/lake_backup.py restore-catalog --source bronze_catalog --dest DIR [--at N|ISO]
   uv run python tools/devops/lake_backup.py push --name alt_pilot --root scratch/alt --exclude '*.npy'
 
 Runs under the cross-project Drive lock so it never overlaps another project's rclone job. `gc` only prints its
 plan unless --apply is given, and --apply refuses --no-lock.
+
+A source with `export_from` ships an incremental export (weekly SQLite base + cumulative row delta, see
+src/data/catalog_export.py) refreshed right before its push; `restore-catalog` restores only that export and
+reassembles the databases into --dest.
 """
 from __future__ import annotations
 
@@ -22,7 +27,7 @@ import sys
 import tempfile
 import tomllib
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +36,8 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from src.config.secrets import read_secret  # noqa: E402
+from src.data.catalog_export import BASE_SUFFIX, DELTA_SUFFIX, CatalogExportSpec, reassemble  # noqa: E402
+from src.data.catalog_export import export as export_catalog  # noqa: E402
 from src.data.lake_backup import (  # noqa: E402
     BackupError,
     BackupSource,
@@ -49,6 +56,25 @@ STATUS_PATH = REPO / "data" / "state" / "lake_backup_status.json"
 LOCK_WAIT_NOTE = "waiting for the shared Drive lock"
 
 
+def _data_path(args: argparse.Namespace, configured: str) -> Path:
+    if getattr(args, "data_root", None) is not None:
+        return (Path(args.data_root) / Path(configured).relative_to("data")).resolve()
+    return (REPO / configured).resolve()
+
+
+def _export_specs(args: argparse.Namespace, config: dict[str, Any]) -> dict[str, CatalogExportSpec]:
+    """Incremental export settings of the sources that declare ``export_from``, by source name."""
+    return {
+        str(row["name"]): CatalogExportSpec(
+            _data_path(args, str(row["export_from"])),
+            rebase_after=timedelta(days=int(row["rebase_days"])),
+            max_delta_ratio=float(row["rebase_delta_ratio"]),
+        )
+        for row in config["source"]
+        if "export_from" in row
+    }
+
+
 def _sources(args: argparse.Namespace, config: dict[str, Any]) -> list[BackupSource]:
     if args.root:
         return [BackupSource(args.name, (REPO / args.root).resolve(), exclude=tuple(args.exclude or ()))]
@@ -60,8 +86,7 @@ def _sources(args: argparse.Namespace, config: dict[str, Any]) -> list[BackupSou
         out.append(
             BackupSource(
                 row["name"],
-                (Path(args.data_root) / Path(row["root"]).relative_to("data")).resolve()
-                if getattr(args, "data_root", None) is not None else (REPO / row["root"]).resolve(),
+                _data_path(args, str(row["root"])),
                 exclude=tuple(row.get("exclude", ())),
                 immutable=bool(row.get("immutable", False)),
                 segment_bytes=int(row.get("segment_mib", 256)) * 1024 * 1024,
@@ -158,7 +183,7 @@ def _plan_summary(plan: GcPlan) -> dict[str, object]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["push", "verify", "restore", "gc"])
+    parser.add_argument("command", choices=["push", "verify", "restore", "gc", "restore-catalog"])
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--source", action="append")
     parser.add_argument("--name", default="adhoc")
@@ -181,8 +206,11 @@ def main() -> int:
     log = logging.getLogger("lake_backup")
     config = tomllib.loads(args.config.read_text(encoding="utf-8"))
     sources = _sources(args, config)
-    if args.command == "restore" and (args.dest is None or len(sources) != 1):
+    if args.command in ("restore", "restore-catalog") and (args.dest is None or len(sources) != 1):
         raise SystemExit("restore needs exactly one --source (or --root) and --dest")
+    exports = _export_specs(args, config)
+    if args.command == "restore-catalog" and sources[0].name not in exports:
+        raise SystemExit("restore-catalog needs a source with export_from")
     if args.apply and (args.command != "gc" or args.no_lock):
         raise SystemExit("--apply is only valid for gc and requires the shared Drive lock")
     status_path = Path(args.status) if args.status is not None else STATUS_PATH
@@ -191,7 +219,7 @@ def main() -> int:
     results: dict[str, object] = {}
     lock_path = Path(args.lock_file) if args.lock_file is not None else _default_lock_file()
     if args.no_lock:
-        rc = _run_sources(args, config, sources, results, log)
+        rc = _run_sources(args, config, sources, results, log, exports)
     else:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "w") as lock:
@@ -201,7 +229,7 @@ def main() -> int:
                     _write_status(status_path, rc=LOCK_TIMEOUT_RC, sources={})
                 sys.stdout.write(json.dumps({"error": "lock timeout", "lock": str(lock_path)}, ensure_ascii=False) + "\n")
                 return LOCK_TIMEOUT_RC
-            rc = _run_sources(args, config, sources, results, log)
+            rc = _run_sources(args, config, sources, results, log, exports)
     if args.command == "push":
         _write_status(status_path, rc=rc, sources=results)
     sys.stdout.write(json.dumps(results, ensure_ascii=False) + "\n")
@@ -210,13 +238,19 @@ def main() -> int:
 
 def _run_sources(
     args: argparse.Namespace, config: dict[str, Any], sources: list[BackupSource], results: dict[str, object],
-    log: logging.Logger,
+    log: logging.Logger, exports: dict[str, CatalogExportSpec] | None = None,
 ) -> int:
     rc = 0
     for source in sources:
         work = None
         try:
             log.info("[DATA] lake_backup command=%s source=%s status=START", args.command, source.name)
+            spec = (exports or {}).get(source.name)
+            if args.command == "push" and spec is not None:
+                exported = export_catalog(spec, source.root, source.root.parent / f".{source.name}.work",
+                                          now=datetime.now(UTC))
+                log.info("[DATA] lake_backup command=export source=%s rebased=%s", source.name,
+                         [report.database for report in exported if report.rebased])
             if args.command == "push" and not source.root.is_dir():
                 if source.optional:
                     results[source.name] = {"skipped": "root_missing"}
@@ -238,6 +272,11 @@ def _run_sources(
                 problems = verify(store, work, source.name)
                 results[source.name] = {"problems": problems}
                 rc = rc or (1 if problems else 0)
+            elif args.command == "restore-catalog":
+                staging = work / "export"
+                restore_report = restore(source, store, staging, work / "fetch",
+                                         patterns=("*" + BASE_SUFFIX, "*" + DELTA_SUFFIX), at=args.at)
+                results[source.name] = {**asdict(restore_report), "databases": list(reassemble(staging, args.dest))}
             else:
                 restore_report = restore(source, store, args.dest, work, patterns=tuple(args.pattern or ()), at=args.at)
                 results[source.name] = asdict(restore_report)
