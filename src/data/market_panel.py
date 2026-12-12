@@ -213,7 +213,7 @@ def _load_input_manifest(
 
     directory = Path(dataset_dir)
     try:
-        paths = dataset_partition_paths(directory, allow_legacy=False)
+        paths = dataset_partition_paths(directory)
     except PITDataError as exc:
         raise PITDataError(f"invalid market-panel input manifest: {directory}") from exc
     if not paths:

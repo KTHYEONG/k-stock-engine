@@ -175,7 +175,7 @@ def _lagging_silver(monkeypatch: pytest.MonkeyPatch, *, bronze: bool, last: date
     monkeypatch.setattr(registry_module, "DatasetRegistry", _Registry)
     monkeypatch.setattr(
         datasets_module, "universe_sessions",
-        lambda silver_root, universe_id, allow_legacy: (universe_id, (last,)),
+        lambda silver_root, universe_id: (universe_id, (last,)),
     )
     monkeypatch.setattr(jobs, "_data_session_present", lambda root, session: bronze)
 
@@ -250,7 +250,7 @@ def test_lag_session_none_when_current_or_unreadable(tmp_path: Path, monkeypatch
     assert jobs._silver_lag_session(tmp_path, DAY) == jobs._previous_session(DAY)
 
     for error in (OSError("universe catalog unreadable"), PITDataError("bad universe")):
-        def _unreadable(silver_root: Path, universe_id: str, allow_legacy: bool, _error: BaseException = error) -> None:
+        def _unreadable(silver_root: Path, universe_id: str, _error: BaseException = error) -> None:
             raise _error
 
         monkeypatch.setattr(datasets_module, "universe_sessions", _unreadable)

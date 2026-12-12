@@ -280,7 +280,7 @@ def test_publish_rejects_an_invalid_existing_manifest(tmp_path: Path) -> None:
         )
 
 
-def test_universe_sessions_reads_v2_and_legacy_manifests(tmp_path: Path) -> None:
+def test_universe_sessions_reads_v2_and_rejects_legacy_manifests(tmp_path: Path) -> None:
     v2 = publish_dataset(
         layer_root=tmp_path / "silver",
         identity=_identity(kind="ordinary_universe", layer=DatasetLayer.SILVER),
@@ -306,10 +306,8 @@ def test_universe_sessions_reads_v2_and_legacy_manifests(tmp_path: Path) -> None
         ),
         encoding="utf-8",
     )
-    assert universe_sessions(tmp_path / "silver", legacy_id) == (
-        legacy_id,
-        (date(2024, 1, 2), date(2024, 1, 3)),
-    )
+    with pytest.raises(PITDataError, match=rf"unsupported dataset manifest schema None at .*{legacy_id}.*rebuild"):
+        universe_sessions(tmp_path / "silver", legacy_id)
 
 
 def test_manifest_schema_is_v2_and_json_is_readable(tmp_path: Path) -> None:
@@ -558,43 +556,21 @@ def test_universe_sessions_rejects_unreadable_and_non_ordered_manifests(tmp_path
     with pytest.raises(PITDataError, match="invalid ordinary-universe manifest"):
         universe_sessions(silver, missing_id)
 
-    manifest_path.write_text(json.dumps({"dataset_id": missing_id, "partitions": []}), encoding="utf-8")
-    with pytest.raises(PITDataError, match="invalid ordinary-universe manifest"):
-        universe_sessions(silver, missing_id)
-
-    manifest_path.write_text(json.dumps({"dataset_id": missing_id, "partitions": [1]}), encoding="utf-8")
-    with pytest.raises(PITDataError, match="invalid ordinary-universe partition"):
-        universe_sessions(silver, missing_id)
-
     manifest_path.write_text(
-        json.dumps({"dataset_id": missing_id, "partitions": [{"session": "bad"}]}),
+        json.dumps({"dataset_id": missing_id, "schema": "dataset-manifest-v1", "partitions": [{"session": "2024-01-02"}]}),
         encoding="utf-8",
     )
-    with pytest.raises(PITDataError, match="partition session"):
-        universe_sessions(silver, missing_id)
-
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "dataset_id": missing_id,
-                "partitions": [{"session": "2024-01-03"}, {"session": "2024-01-02"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(PITDataError, match="strictly ordered"):
+    with pytest.raises(PITDataError, match="unsupported dataset manifest schema 'dataset-manifest-v1'"):
         universe_sessions(silver, missing_id)
 
 
-def test_dataset_compatibility_readers_and_digest_boundaries(tmp_path: Path, monkeypatch) -> None:
+def test_dataset_legacy_rejection_and_digest_boundaries(tmp_path: Path, monkeypatch) -> None:
     import src.data.datasets as dataset_module
     from src.data.datasets import (
         dataset_partition_paths,
         dataset_reference,
         normalize_bronze_digest,
-        read_dataset_compat,
         resolve_bronze_digest,
-        _legacy_partition_sessions,
     )
 
     with pytest.raises(PITDataError, match="kind mismatch"):
@@ -617,31 +593,17 @@ def test_dataset_compatibility_readers_and_digest_boundaries(tmp_path: Path, mon
     legacy = tmp_path / "legacy" / legacy_id
     legacy.mkdir(parents=True)
     manifest = legacy / MANIFEST_NAME
-    manifest.write_text(json.dumps({"dataset_id": legacy_id, "partitions": {}}), encoding="utf-8")
-    with pytest.raises(PITDataError, match="invalid dataset partitions"):
-        dataset_partition_paths(legacy, allow_legacy=True)
-    manifest.write_text(json.dumps({"dataset_id": legacy_id, "partitions": [1]}), encoding="utf-8")
-    with pytest.raises(PITDataError, match="invalid dataset partition"):
-        dataset_partition_paths(legacy, allow_legacy=True)
-    manifest.write_text(json.dumps({"dataset_id": legacy_id, "partitions": [{"path": "x", "sha256": "bad"}]}), encoding="utf-8")
-    with pytest.raises(PITDataError, match="invalid dataset partition metadata"):
-        dataset_partition_paths(legacy, allow_legacy=True)
     part = legacy / "x"
     pl.DataFrame({"value": [1]}).write_parquet(part)
     digest = __import__("hashlib").sha256(part.read_bytes()).hexdigest()
-    manifest.write_text(
-        json.dumps({"dataset_id": legacy_id, "partitions": [{"path": "x", "sha256": digest}, {"path": "x", "sha256": digest}]}),
-        encoding="utf-8",
-    )
-    with pytest.raises(PITDataError, match="duplicate dataset partition"):
-        dataset_partition_paths(legacy, allow_legacy=True)
     manifest.write_text(json.dumps({"dataset_id": legacy_id, "partitions": [{"path": "x", "sha256": digest}]}), encoding="utf-8")
-    assert read_dataset_compat(legacy).collect().height == 1
-    assert read_dataset_compat(legacy, columns=["value"]).collect().height == 1
-    empty_legacy = tmp_path / "legacy-empty" / legacy_id
-    empty_legacy.mkdir(parents=True)
-    (empty_legacy / MANIFEST_NAME).write_text(json.dumps({"dataset_id": legacy_id, "partitions": []}), encoding="utf-8")
-    assert read_dataset_compat(empty_legacy).collect().height == 0
+    with pytest.raises(PITDataError, match=rf"unsupported dataset manifest schema None at .*{legacy_id}"):
+        dataset_partition_paths(legacy)
+    manifest.write_text(
+        json.dumps({"dataset_id": legacy_id, "schema": "dataset-manifest-v1", "partitions": []}), encoding="utf-8"
+    )
+    with pytest.raises(PITDataError, match="rebuild the dataset with the current pipeline"):
+        dataset_partition_paths(legacy)
 
     with pytest.raises(PITDataError, match="does not match"):
         resolve_bronze_digest("a" * 64, ["b"])
@@ -654,26 +616,6 @@ def test_dataset_compatibility_readers_and_digest_boundaries(tmp_path: Path, mon
         normalize_bronze_digest("bronze:bad", ["b"])
     with pytest.raises(PITDataError, match="SHA-256"):
         normalize_bronze_digest("bad", ["b"])
-
-    def _legacy_partitions(raw: object, dataset_id: str = legacy_id) -> None:
-        manifest.write_text(json.dumps({"dataset_id": dataset_id, "partitions": raw}), encoding="utf-8")
-
-    _legacy_partitions({})
-    with pytest.raises(PITDataError, match="invalid ordinary-universe partitions"):
-        _legacy_partition_sessions({})
-    _legacy_partitions([1])
-    with pytest.raises(PITDataError, match="invalid ordinary-universe partition"):
-        _legacy_partition_sessions([1])
-    _legacy_partitions([{"session": 1}])
-    with pytest.raises(PITDataError, match="partition session"):
-        _legacy_partition_sessions([{"session": 1}])
-    _legacy_partitions([{"path": "part.parquet"}])
-    with pytest.raises(PITDataError, match="lacks session"):
-        _legacy_partition_sessions([{"path": "part.parquet"}])
-    _legacy_partitions([{"session": "bad"}])
-    with pytest.raises(PITDataError, match="partition session"):
-        _legacy_partition_sessions([{"session": "bad"}])
-    assert _legacy_partition_sessions([{"path": "session=2024-01-02/part.parquet"}]) == [date(2024, 1, 2)]
 
 
 def test_dataset_v2_universe_and_republish_error_boundaries(tmp_path: Path, monkeypatch) -> None:

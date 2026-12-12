@@ -57,7 +57,6 @@ _FROZEN: tuple[tuple[object, str, object], ...] = (
     (fact_page_meta, "REVISION", 1),
     (datasets, "SCHEMA_VERSION", "dataset-manifest-v2"),
     (receipt_catalog, "_SCHEMA_VERSION", 2),
-    (intents, "SCHEMA_VERSION", "v2"),
     (registry, "_SCHEMA_VERSION", 2),
 )
 
@@ -80,6 +79,10 @@ def test_revision_values_are_frozen() -> None:
         actual = getattr(module, name)
         assert actual == expected
         assert type(actual) is type(expected)
+
+
+def test_unread_intent_schema_marker_is_retired() -> None:
+    assert not hasattr(intents, "SCHEMA_VERSION")
 
 
 def test_duplicates_resolve_to_single_source() -> None:

@@ -38,7 +38,7 @@ def _verified_partitions(dataset_dir: Path, *, label: str) -> list[str]:
     except PITDataError as exc:
         raise PITDataError(f"invalid {label} manifest: {dataset_dir}: {exc}") from exc
     try:
-        paths = dataset_partition_paths(dataset_dir, allow_legacy=False)
+        paths = dataset_partition_paths(dataset_dir)
     except PITDataError as exc:
         raise PITDataError(f"invalid {label} dataset: {dataset_dir}: {exc}") from exc
     if not paths:

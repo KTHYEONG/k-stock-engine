@@ -46,7 +46,7 @@ class InvestorFlowUnionResult:
 
 def _input_paths(dataset_dir: Path, label: str, *, expected_kind: str) -> tuple[str, tuple[Path, ...]]:
     """Return the dataset id and verified partition paths without reading row data."""
-    paths = dataset_partition_paths(dataset_dir, allow_legacy=False)
+    paths = dataset_partition_paths(dataset_dir)
     if not paths:
         return dataset_dir.name, ()
     try:

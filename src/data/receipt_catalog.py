@@ -27,7 +27,6 @@ __all__ = [
 ]
 
 _SCHEMA_VERSION = 2
-_LEGACY_SCHEMA_VERSION = 1
 _SQLITE_TIMEOUT_SECONDS = 30.0
 _BUSY_TIMEOUT_MS = 30_000
 _FISCAL_PATTERN = re.compile(r"\d{4}Q[1-4]")
@@ -212,7 +211,7 @@ class ReceiptCatalog:
         try:
             uninitialized = self._is_uninitialized(connection)
             if not uninitialized:
-                self._validate_schema(connection, allow_legacy=False)
+                self._validate_schema(connection)
         except sqlite3.Error as exc:
             connection.close()
             raise PITDataError("receipt catalog database is corrupt") from exc
@@ -260,7 +259,7 @@ class ReceiptCatalog:
         if index not in index_names:
             raise PITDataError(f"receipt catalog {table} index is missing")
 
-    def _validate_schema(self, connection: sqlite3.Connection, *, allow_legacy: bool) -> tuple[int, int]:
+    def _validate_schema(self, connection: sqlite3.Connection) -> tuple[int, int]:
         """Validate metadata plus every table the current schema version owns.
 
         Returns:
@@ -268,7 +267,7 @@ class ReceiptCatalog:
 
         Raises:
             PITDataError: the database is not a catalog, the version is
-                unknown, a legacy ``v1`` database is read before it is migrated, or a
+                not the current one (a legacy ``v1`` database is no longer migrated), or a
                 table is missing its columns or indexes.
         """
         try:
@@ -282,17 +281,17 @@ class ReceiptCatalog:
                 raise PITDataError("receipt catalog metadata is missing")
             schema_version, sequence, row_count = metadata_rows[0]
             version = int(schema_version)
-            if version not in (_LEGACY_SCHEMA_VERSION, _SCHEMA_VERSION):
-                raise PITDataError(f"unsupported receipt catalog schema_version: {schema_version!r}")
-            if version == _LEGACY_SCHEMA_VERSION and not allow_legacy:
-                raise PITDataError("receipt catalog needs migration")
+            if version != _SCHEMA_VERSION:
+                raise PITDataError(
+                    f"unsupported receipt catalog schema_version: {schema_version!r} at {self._database_path} "
+                    f"(expected {_SCHEMA_VERSION}); restore a backup written by the current schema"
+                )
             self._require_columns(connection, "receipts", _RECEIPT_COLUMNS)
             self._require_index(connection, "receipts", "idx_receipts_source_status")
-            if version >= _SCHEMA_VERSION:
-                self._require_columns(connection, "blobs", _BLOB_COLUMNS)
-                self._require_index(connection, "blobs", "idx_blobs_source_usable")
-                self._require_columns(connection, "ranges", _RANGE_COLUMNS)
-                self._require_index(connection, "ranges", "idx_ranges_source_subject_start")
+            self._require_columns(connection, "blobs", _BLOB_COLUMNS)
+            self._require_index(connection, "blobs", "idx_blobs_source_usable")
+            self._require_columns(connection, "ranges", _RANGE_COLUMNS)
+            self._require_index(connection, "ranges", "idx_ranges_source_subject_start")
         except sqlite3.Error as exc:
             raise PITDataError("receipt catalog database is corrupt") from exc
         sequence_int = int(sequence)
@@ -371,15 +370,6 @@ class ReceiptCatalog:
         connection.execute(
             "INSERT OR IGNORE INTO catalog_metadata(singleton, schema_version, sequence, row_count) "
             "VALUES (1, ?, 0, 0)",
-            (_SCHEMA_VERSION,),
-        )
-
-    @staticmethod
-    def _migrate_legacy_schema(connection: sqlite3.Connection) -> None:
-        """Bring a legacy ``v1`` catalog to the current version in the caller's transaction."""
-        ReceiptCatalog._create_blobs_and_ranges(connection)
-        connection.execute(
-            "UPDATE catalog_metadata SET schema_version = ? WHERE singleton = 1",
             (_SCHEMA_VERSION,),
         )
 
@@ -677,10 +667,7 @@ class ReceiptCatalog:
             connection.execute("BEGIN IMMEDIATE")
             if not database_existed or self._is_uninitialized(connection):
                 self._create_schema(connection)
-            else:
-                self._validate_schema(connection, allow_legacy=True)
-                self._migrate_legacy_schema(connection)
-            _, row_count = self._validate_schema(connection, allow_legacy=False)
+            _, row_count = self._validate_schema(connection)
             for blob in prepared_blobs:
                 self._write_blob(connection, blob)
             for entry in prepared_entries:
@@ -1005,7 +992,7 @@ class ReceiptCatalog:
         return self._commit(_delete)
 
     def _commit(self, work: Callable[[sqlite3.Connection], None]) -> CatalogRevision:
-        """Run one catalog mutation, migrating a ``v1`` database first, and commit it."""
+        """Run one catalog mutation and commit it."""
         try:
             self._root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:  # pragma: no cover - external filesystem guard
@@ -1016,10 +1003,7 @@ class ReceiptCatalog:
             connection.execute("BEGIN IMMEDIATE")
             if not database_existed or self._is_uninitialized(connection):
                 self._create_schema(connection)
-            else:
-                self._validate_schema(connection, allow_legacy=True)
-                self._migrate_legacy_schema(connection)
-            self._validate_schema(connection, allow_legacy=False)
+            self._validate_schema(connection)
             work(connection)
             connection.execute(
                 "UPDATE catalog_metadata SET sequence = sequence + 1, row_count = ? WHERE singleton = 1",

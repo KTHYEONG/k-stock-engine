@@ -48,7 +48,7 @@ def _read_verified_partitions(
     """Read either contract at the migration boundary and verify every hash."""
 
     try:
-        paths = dataset_partition_paths(dataset_dir, allow_legacy=False)
+        paths = dataset_partition_paths(dataset_dir)
     except PITDataError as exc:
         raise PITDataError(f"invalid {label} manifest: {dataset_dir}: {exc}") from exc
     if not paths:

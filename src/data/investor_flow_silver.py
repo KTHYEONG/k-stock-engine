@@ -431,7 +431,7 @@ def materialize_investor_flow_silver(
         if len(candidates) != 1:
             raise PITDataError("ordinary universe requires exactly one published dataset")
         universe_dataset_id = candidates[0].name
-    universe_dataset_id, calendar = universe_sessions(root, universe_dataset_id, allow_legacy=False)
+    universe_dataset_id, calendar = universe_sessions(root, universe_dataset_id)
     session_set = frozenset(calendar)
     blobs = list(catalog.blobs(source="ls_investor_flow", usable=True))
     if not blobs:

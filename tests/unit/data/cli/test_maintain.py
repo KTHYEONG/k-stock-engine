@@ -439,7 +439,7 @@ def test_dataset_cli_directory_manifest_and_current_validation_boundaries(tmp_pa
     import pytest
 
     from src.core.pit import PITDataError
-    from src.data.dataset_maintenance import dataset_directories as _dataset_directories, legacy_lineage as _legacy_lineage, legacy_prunable_manifest as _legacy_prunable_manifest, prune_plan as _prune_plan, validated_current_directories as _validated_current_directories
+    from src.data.dataset_maintenance import dataset_directories as _dataset_directories, prune_plan as _prune_plan, validated_current_directories as _validated_current_directories
     from src.data.dataset_registry import REGISTRY_NAME, DatasetRegistry
     import src.data.cli as cli_module
 
@@ -457,41 +457,6 @@ def test_dataset_cli_directory_manifest_and_current_validation_boundaries(tmp_pa
         json.dumps({"partitions": [{"path": "part.parquet"}]}), encoding="utf-8"
     )
     assert nested in _dataset_directories(runtime)
-    assert _legacy_prunable_manifest(nested) is not None
-
-    malformed_root = tmp_path / "legacy-malformed"
-    malformed = malformed_root / "legacy_0123456789abcdef"
-    malformed.mkdir(parents=True)
-    (malformed / "manifest.json").write_text("[]", encoding="utf-8")
-    assert _legacy_prunable_manifest(malformed) is None
-    (malformed / "manifest.json").write_text(json.dumps({"dataset_id": "wrong", "partitions": [{"path": "x"}]}), encoding="utf-8")
-    assert _legacy_prunable_manifest(malformed) is None
-    (malformed / "manifest.json").write_text(json.dumps({"dataset_id": malformed.name, "partitions": []}), encoding="utf-8")
-    assert _legacy_prunable_manifest(malformed) is None
-    (malformed / "manifest.json").write_text(json.dumps({"dataset_id": malformed.name, "partitions": [1]}), encoding="utf-8")
-    assert _legacy_prunable_manifest(malformed) is None
-    content_root = tmp_path / "legacy-content"
-    content_dir = content_root / "legacy_0123456789abcdef"
-    content_dir.mkdir(parents=True)
-    (content_dir / "dataset_manifest.json").write_text(json.dumps({"inputs": {}}), encoding="utf-8")
-    (content_dir / "content_manifest.json").write_text("[]", encoding="utf-8")
-    assert _legacy_prunable_manifest(content_dir) is None
-    (content_dir / "content_manifest.json").write_text(json.dumps({"partitions": [{"path": "part.parquet"}]}), encoding="utf-8")
-    assert _legacy_prunable_manifest(content_dir) is not None
-    missing_content = tmp_path / "legacy-missing-content" / "legacy_0123456789abcdef"
-    missing_content.mkdir(parents=True)
-    (missing_content / "dataset_manifest.json").write_text("{}", encoding="utf-8")
-    assert _legacy_prunable_manifest(missing_content) is None
-
-    valid_id = "ordinary_universe_0123456789abcdef"
-    other_id = "daily_market_1111111111111111"
-    assert _legacy_lineage(
-        {
-            "inputs": {"a": valid_id, "b": f"bronze:{'a' * 64}"},
-            "daily_market_dataset_id": other_id,
-            "universe_dataset_id": "not-an-id",
-        }
-    ) == {valid_id, other_id}
 
     empty_registry = DatasetRegistry(runtime.workspace.state_root)
     with pytest.raises(PITDataError, match="no current datasets"):
@@ -546,8 +511,9 @@ def test_dataset_cli_directory_manifest_and_current_validation_boundaries(tmp_pa
         json.dumps({"partitions": [{"path": "part.parquet"}]}), encoding="utf-8"
     )
     candidates, unreadable = _prune_plan(runtime, DatasetRegistry(runtime.workspace.state_root))
-    assert legacy_orphan in candidates
-    assert not unreadable
+    assert legacy_orphan not in candidates
+    assert legacy_orphan in {path for path, _error in unreadable}
+    assert legacy_orphan.is_dir()
 
     broken = silver / "broken_0123456789abcdef"
     broken.mkdir()

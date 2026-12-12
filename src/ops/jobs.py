@@ -243,7 +243,7 @@ def _silver_lag_session(data_root: Path, today: date) -> date | None:
     try:
         runtime = resolve_data_runtime(data_root=Path(data_root))
         universe_id = DatasetRegistry(runtime.workspace.state_root).require("ordinary_universe")
-        _, sessions = universe_sessions(runtime.workspace.silver_root, universe_id, allow_legacy=False)
+        _, sessions = universe_sessions(runtime.workspace.silver_root, universe_id)
         expected = _previous_session(today)
     except (PITDataError, OSError):
         return None

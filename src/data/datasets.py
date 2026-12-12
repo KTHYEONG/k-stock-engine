@@ -477,16 +477,12 @@ def dataset_partition_paths(
     dataset_dir: Path,
     *,
     known_ids: Callable[[str], bool] | None = None,
-    allow_legacy: bool = True,
 ) -> tuple[Path, ...]:
-    """Return verified partition paths for current and legacy dataset directories.
+    """Return verified partition paths of a current-schema dataset directory.
 
-    R4b builders consume the dataset contract exclusively.  The small legacy reader
-    is retained at this boundary so a migration can be performed without
-    making every builder understand the old manifest spelling.  A manifest
-    that declares the current schema is never downgraded to the compatibility path
-    when verification fails; otherwise a tampered partition could be hidden
-    by the legacy fallback.
+    Raises:
+        PITDataError: the manifest is unreadable, declares another schema (legacy layouts are
+            no longer read), or fails verification.
     """
 
     directory = Path(dataset_dir)
@@ -496,64 +492,27 @@ def dataset_partition_paths(
         raise PITDataError(f"unreadable dataset manifest: {directory}") from exc
     if not isinstance(raw, dict) or raw.get("dataset_id") != directory.name:
         raise PITDataError(f"invalid dataset manifest: {directory}")
+    _require_current_schema(raw, directory)
+    verification = verify_dataset(
+        directory,
+        known_ids=(known_ids or (lambda _dataset_id: True)),
+    )
+    if not verification.passed:
+        raise PITDataError(f"invalid dataset: {'; '.join(verification.failures)}")
+    manifest = load_manifest(directory)
+    return tuple(_safe_partition_path(directory, partition.path) for partition in manifest.partitions)
 
-    if raw.get("schema") == SCHEMA_VERSION:
-        verification = verify_dataset(
-            directory,
-            known_ids=(known_ids or (lambda _dataset_id: True)),
+
+def _require_current_schema(raw: Mapping[str, object], directory: Path) -> None:
+    """Fail closed on a manifest that is not the current schema, naming the path and the remedy."""
+
+    schema = raw.get("schema")
+    if schema != SCHEMA_VERSION:
+        raise PITDataError(
+            f"unsupported dataset manifest schema {schema!r} at {directory} (expected {SCHEMA_VERSION!r}); "
+            "legacy layouts are no longer read: rebuild the dataset with the current pipeline instead of "
+            "restoring it from an old backup"
         )
-        if not verification.passed:
-            raise PITDataError(f"invalid dataset: {'; '.join(verification.failures)}")
-        manifest = load_manifest(directory)
-        return tuple(_safe_partition_path(directory, partition.path) for partition in manifest.partitions)
-
-    if not allow_legacy:
-        raise PITDataError(f"legacy dataset is not accepted by this consumer: {directory}")
-
-    raw_parts = raw.get("partitions")
-    if not isinstance(raw_parts, list):
-        raise PITDataError(f"invalid dataset partitions: {directory}")
-    paths: list[Path] = []
-    seen: set[str] = set()
-    for item in raw_parts:
-        if not isinstance(item, dict):
-            raise PITDataError(f"invalid dataset partition: {directory}")
-        relative = item.get("path")
-        digest = item.get("parquet_sha256", item.get("sha256"))
-        if not isinstance(relative, str) or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-            raise PITDataError(f"invalid dataset partition metadata: {directory}")
-        if relative in seen:
-            raise PITDataError(f"duplicate dataset partition path: {relative}")
-        seen.add(relative)
-        _validate_partition_path(relative)
-        path = _safe_partition_path(directory, relative)
-        try:
-            if file_sha256(path) != digest:
-                raise PITDataError(f"dataset partition hash mismatch: {relative}")
-        except OSError as exc:
-            raise PITDataError(f"unreadable dataset partition: {relative}") from exc
-        paths.append(path)
-    return tuple(paths)
-
-
-def read_dataset_compat(
-    dataset_dir: Path,
-    *,
-    columns: Sequence[str] | None = None,
-    known_ids: Callable[[str], bool] | None = None,
-) -> pl.LazyFrame:
-    """Read a verified dataset or a verified legacy migration source.
-
-    New code should use :func:`read_dataset`.  This adapter exists only at
-    migration and compatibility edges; it deliberately has no write path.
-    """
-
-    directory = Path(dataset_dir)
-    paths = dataset_partition_paths(directory, known_ids=known_ids)
-    if not paths:
-        return pl.LazyFrame()
-    frame = pl.scan_parquet([str(path) for path in paths], hive_partitioning=True)
-    return frame if columns is None else frame.select(*columns)
 
 
 def resolve_bronze_digest(
@@ -587,31 +546,6 @@ def normalize_bronze_digest(value: str | None, values: Sequence[str]) -> str:
     return f"bronze:{text}"
 
 
-def _legacy_partition_sessions(raw_partitions: object) -> list[date]:
-    if not isinstance(raw_partitions, list):
-        raise PITDataError("invalid ordinary-universe partitions")
-    sessions: list[date] = []
-    for item in raw_partitions:
-        if not isinstance(item, dict):
-            raise PITDataError("invalid ordinary-universe partition")
-        raw_session = item.get("session")
-        if not isinstance(raw_session, str) and raw_session is not None:
-            raise PITDataError("invalid ordinary-universe partition session")
-        if raw_session is None:
-            path = item.get("path")
-            if not isinstance(path, str) or "session=" not in path:
-                raise PITDataError("ordinary-universe partition lacks session")
-            raw_session = path.split("session=", 1)[1].split("/", 1)[0]
-        try:
-            session = date.fromisoformat(str(raw_session)[:10])
-        except ValueError as exc:
-            raise PITDataError("invalid ordinary-universe partition session") from exc
-        if sessions and session <= sessions[-1]:
-            raise PITDataError("ordinary-universe partitions are not strictly ordered")
-        sessions.append(session)
-    return sessions
-
-
 def canonical_content_hash(frame: pl.DataFrame, ordered_columns: list[str]) -> str:
     """Return a row-order-invariant content fingerprint for migration audits."""
 
@@ -630,9 +564,7 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def universe_sessions(
-    silver_root: Path, universe_id: str, *, allow_legacy: bool = True
-) -> tuple[str, tuple[date, ...]]:
+def universe_sessions(silver_root: Path, universe_id: str) -> tuple[str, tuple[date, ...]]:
     """Return the explicit ordinary-universe dataset id and ordered sessions."""
 
     dataset = Path(silver_root) / universe_id
@@ -643,49 +575,42 @@ def universe_sessions(
     if not isinstance(raw, dict) or raw.get("dataset_id") != dataset.name:
         raise PITDataError("invalid ordinary-universe manifest")
 
-    if raw.get("schema") == SCHEMA_VERSION:
+    _require_current_schema(raw, dataset)
+    try:
+        verification = verify_dataset(dataset, known_ids=lambda _dataset_id: True)
+    except PITDataError as exc:
+        raise PITDataError("invalid ordinary-universe manifest") from exc
+    if not verification.passed:
+        raise PITDataError(f"invalid ordinary-universe manifest: {'; '.join(verification.failures)}")
+    manifest = load_manifest(dataset)
+    if manifest.kind != "ordinary_universe":
+        raise PITDataError("invalid ordinary-universe kind")
+    sessions: list[date] = []
+    for partition in manifest.partitions:
+        path = _safe_partition_path(dataset, partition.path)
         try:
-            verification = verify_dataset(dataset, known_ids=lambda _dataset_id: True)
-        except PITDataError as exc:
-            raise PITDataError("invalid ordinary-universe manifest") from exc
-        if not verification.passed:
-            raise PITDataError(f"invalid ordinary-universe manifest: {'; '.join(verification.failures)}")
-        manifest = load_manifest(dataset)
-        if manifest.kind != "ordinary_universe":
-            raise PITDataError("invalid ordinary-universe kind")
-        sessions: list[date] = []
-        for partition in manifest.partitions:
-            path = _safe_partition_path(dataset, partition.path)
+            frame = pl.read_parquet(path, columns=["session"])
+            values = frame.get_column("session").unique().to_list()
+        except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+            raise PITDataError("invalid ordinary-universe partition") from exc
+        if not values:
+            match = re.search(r"(?:^|/)session=([^/]+)(?:/|$)", partition.path)
+            if match is None:
+                raise PITDataError("ordinary-universe partition lacks session")
             try:
-                frame = pl.read_parquet(path, columns=["session"])
-                values = frame.get_column("session").unique().to_list()
-            except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
-                raise PITDataError("invalid ordinary-universe partition") from exc
-            if not values:
-                match = re.search(r"(?:^|/)session=([^/]+)(?:/|$)", partition.path)
-                if match is None:
-                    raise PITDataError("ordinary-universe partition lacks session")
+                values = [date.fromisoformat(match.group(1))]
+            except ValueError as exc:
+                raise PITDataError("invalid ordinary-universe partition session") from exc
+        for value in values:
+            if not isinstance(value, date):
                 try:
-                    values = [date.fromisoformat(match.group(1))]
+                    value = date.fromisoformat(str(value)[:10])
                 except ValueError as exc:
                     raise PITDataError("invalid ordinary-universe partition session") from exc
-            for value in values:
-                if not isinstance(value, date):
-                    try:
-                        value = date.fromisoformat(str(value)[:10])
-                    except ValueError as exc:
-                        raise PITDataError("invalid ordinary-universe partition session") from exc
-                if sessions and value <= sessions[-1]:
-                    raise PITDataError("ordinary-universe partitions are not strictly ordered")
-                sessions.append(value)
-        return universe_id, tuple(sessions)
-
-    if not allow_legacy:
-        raise PITDataError("legacy ordinary-universe manifest is not accepted by this consumer")
-    parts = raw.get("partitions")
-    if not isinstance(parts, list) or not parts:
-        raise PITDataError("invalid ordinary-universe manifest")
-    return universe_id, tuple(_legacy_partition_sessions(parts))
+            if sessions and value <= sessions[-1]:
+                raise PITDataError("ordinary-universe partitions are not strictly ordered")
+            sessions.append(value)
+    return universe_id, tuple(sessions)
 
 
 def _validate_kind(kind: str) -> None:

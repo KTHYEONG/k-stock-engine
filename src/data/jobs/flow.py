@@ -51,7 +51,7 @@ def _universe_calendar(ctx: JobContext) -> tuple[date, ...]:
 
     registry = DatasetRegistry(ctx.runtime.workspace.state_root)
     universe_id = registry.require("ordinary_universe")
-    _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id, allow_legacy=False)
+    _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id)
     if not calendar:
         raise PITDataError("ordinary universe has no sessions")
     return calendar
@@ -200,7 +200,7 @@ def _read_ls_valued_cells(*, silver_root: Path, dataset_id: str) -> pl.DataFrame
     """Cells the current LS Silver dataset already values."""
     dataset_dir = Path(silver_root) / dataset_id
     try:
-        paths = dataset_partition_paths(dataset_dir, allow_legacy=False)
+        paths = dataset_partition_paths(dataset_dir)
     except PITDataError as exc:
         raise PITDataError(f"invalid investor_flow_ls dataset: {dataset_dir}: {exc}") from exc
     if not paths:

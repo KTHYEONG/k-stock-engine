@@ -497,7 +497,6 @@ _LIVE_SUBCOMMANDS = frozenset(
         "collect-krx-hedge-series",
         "collect-krx-trend-series",
         "collect-krx-cash-series",
-        "migrate-snapshot-krx",
         "collect-kind-notices",
         "collect-kind-documents",
         "collect-ls-investor-flow",

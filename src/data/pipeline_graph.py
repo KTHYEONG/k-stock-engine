@@ -584,7 +584,7 @@ def _preview_daily_market(ctx: RefreshContext) -> DatasetIdentity:
     from src.data.datasets import universe_sessions
 
     universe_id = ctx.registry.require("ordinary_universe")
-    _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id, allow_legacy=False)
+    _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id)
     entries = ctx.catalog.latest(
         source="krx_daily_market",
         natural_keys={session.isoformat() for session in calendar},
@@ -638,7 +638,7 @@ def _preview_index_series(ctx: RefreshContext, *, config_path_kind: str) -> Data
         runtime_config.hedge_series if config_path_kind == "hedge" else runtime_config.trend_series
     )
     universe_id = ctx.registry.require("ordinary_universe")
-    _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id, allow_legacy=False)
+    _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id)
     sessions = tuple(day for day in calendar if day >= config.collection_start)
     source_hashes = _index_series_source_hashes(ctx, source=config.source, sessions=sessions)
     params: dict[str, str] = {
@@ -684,7 +684,7 @@ def _preview_cash_series(ctx: RefreshContext) -> DatasetIdentity:
 
     config = load_cash_series_config(load_runtime_config().cash_series)
     universe_id = ctx.registry.require("ordinary_universe")
-    _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id, allow_legacy=False)
+    _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id)
     sessions = tuple(day for day in calendar if day >= config.collection_start)
     source_hashes = _index_series_source_hashes(ctx, source=KRX_CASH_SERIES_SOURCE, sessions=sessions)
     return DatasetIdentity(

@@ -114,7 +114,7 @@ def _resolve_universe(universe_root: Path, dataset_id: str | None) -> tuple[str,
         if len(candidates) != 1:
             raise PITDataError("ordinary universe requires exactly one published dataset")
         dataset_id = candidates[0].name
-    return universe_sessions(root, dataset_id, allow_legacy=False)
+    return universe_sessions(root, dataset_id)
 
 
 def _load_session_payload(entry: ReceiptIndexEntry, session: date) -> list[Any]:

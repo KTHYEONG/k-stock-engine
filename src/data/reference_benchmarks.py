@@ -111,7 +111,7 @@ def load_benchmark_definitions(path: Path) -> tuple[str, tuple[BenchmarkDefiniti
 
 def _load_panel_frame(market_panel_path: Path) -> tuple[str, pl.DataFrame, list[Any]]:
     try:
-        paths = dataset_partition_paths(market_panel_path, allow_legacy=False)
+        paths = dataset_partition_paths(market_panel_path)
         try:
             manifest = load_manifest(market_panel_path)
         except PITDataError:

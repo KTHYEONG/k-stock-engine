@@ -636,44 +636,28 @@ def _legacy_catalog(catalog_root: Path, entries: Sequence[ReceiptIndexEntry]) ->
     connection.close()
 
 
-def test_v1_database_is_migrated_in_place_by_the_next_publish(tmp_path: Path) -> None:
+def test_v1_database_fails_closed_on_read_and_write_without_mutation(tmp_path: Path) -> None:
     catalog_root = tmp_path / "catalog"
     catalog_root.mkdir(parents=True)
     legacy = tuple(_entry(tmp_path, natural_key=f"2024-01-0{index}") for index in (2, 3, 4))
     _legacy_catalog(catalog_root, legacy)
+    database = catalog_root / "catalog.sqlite3"
     catalog = ReceiptCatalog(catalog_root)
 
-    with pytest.raises(PITDataError, match="needs migration"):
+    with pytest.raises(PITDataError, match=r"schema_version: 1 at .*catalog\.sqlite3"):
         catalog.latest(source="krx_daily_market", natural_keys=["2024-01-02"])
-    with pytest.raises(PITDataError, match="needs migration"):
+    with pytest.raises(PITDataError, match="schema_version"):
         list(catalog.blobs(source="krx_daily_market"))
+    with pytest.raises(PITDataError, match="schema_version"):
+        _publish(catalog, ())
+    with pytest.raises(PITDataError, match="schema_version"):
+        catalog.delete_receipts(source="krx_daily_market")
 
-    upgrade = _publish(catalog, ())
-
-    with sqlite3.connect(catalog_root / "catalog.sqlite3") as connection:
-        tables = {
-            str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        }
-        assert {"blobs", "ranges"} <= tables
-        version = connection.execute("SELECT schema_version FROM catalog_metadata").fetchone()[0]
-    assert int(version) == 2
-    assert upgrade.row_count == 3
-    assert sorted(catalog.latest(source="krx_daily_market", natural_keys=list("123"))) == []
-
-
-def test_migration_preserves_every_legacy_receipt(tmp_path: Path) -> None:
-    catalog_root = tmp_path / "catalog"
-    catalog_root.mkdir(parents=True)
-    legacy = tuple(_entry(tmp_path, natural_key=f"2024-01-0{index}") for index in (2, 3, 4))
-    _legacy_catalog(catalog_root, legacy)
-    catalog = ReceiptCatalog(catalog_root)
-
-    _publish(catalog, ())
-
-    found = catalog.latest(source="krx_daily_market", natural_keys=[e.natural_key for e in legacy])
-    assert {key: entry.content_hash for key, entry in found.items()} == {
-        entry.natural_key: entry.content_hash for entry in legacy
-    }
+    with sqlite3.connect(database) as connection:
+        assert int(connection.execute("SELECT schema_version FROM catalog_metadata").fetchone()[0]) == 1
+        tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert tables == {"catalog_metadata", "receipts"}
+        assert connection.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == len(legacy)
 
 
 def test_dangling_receipt_reference_is_rejected_and_commits_nothing(tmp_path: Path) -> None:
@@ -1039,21 +1023,6 @@ def test_deleting_receipts_on_a_missing_catalog_creates_an_empty_one(tmp_path: P
     assert (revision.sequence, revision.row_count) == (1, 0)
     assert list(catalog.blobs(source="krx_daily_market")) == []
     assert catalog.successful_keys(source="krx_daily_market") == frozenset()
-
-
-def test_deleting_receipts_migrates_a_legacy_catalog(tmp_path: Path) -> None:
-    catalog_root = tmp_path / "catalog"
-    catalog_root.mkdir(parents=True)
-    legacy = tuple(_entry(tmp_path, natural_key=f"2024-01-0{index}") for index in (2, 3))
-    _legacy_catalog(catalog_root, legacy)
-    catalog = ReceiptCatalog(catalog_root)
-
-    revision = catalog.delete_receipts(source="krx_daily_market")
-
-    assert revision.row_count == 0
-    assert catalog.latest(source="krx_daily_market", natural_keys=["2024-01-02", "2024-01-03"]) == {}
-    assert catalog.blob_digest(source="krx_daily_market") == dataset_digest([])
-
 
 
 def test_streaming_rows_performs_no_path_resolution(tmp_path: Path, monkeypatch) -> None:

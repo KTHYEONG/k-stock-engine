@@ -15,8 +15,6 @@ from datetime import datetime
 
 from src.core.instruments import AssetKind
 
-SCHEMA_VERSION = "v2"
-
 
 @dataclass(frozen=True, slots=True)
 class TradeIntent:

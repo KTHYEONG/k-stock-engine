@@ -222,7 +222,7 @@ def _decode_page(
 
 def _load_daily_calendar(daily_market_path: Path) -> tuple[date, ...]:
     sessions: set[date] = set()
-    for path in dataset_partition_paths(Path(daily_market_path), allow_legacy=False):
+    for path in dataset_partition_paths(Path(daily_market_path)):
         try:
             frame = pl.read_parquet(path, columns=["session"])
         except pl.exceptions.ColumnNotFoundError:

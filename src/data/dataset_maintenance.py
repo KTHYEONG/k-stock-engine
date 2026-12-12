@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -87,66 +86,6 @@ def stale_inputs_for_directory(
     return stale
 
 
-def legacy_prunable_manifest(path: Path) -> Mapping[str, object] | None:
-    """A structurally valid legacy dataset manifest eligible for pruning."""
-    manifest_path = path / "manifest.json"
-    if not manifest_path.is_file():
-        manifest_path = path / "dataset_manifest.json"
-    try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    if manifest_path.name == "dataset_manifest.json":
-        content_path = path / "content_manifest.json"
-        try:
-            content = json.loads(content_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return None
-        if not isinstance(content, dict):
-            return None
-        merged = dict(content)
-        merged.update(raw)
-        merged["dataset_id"] = path.name
-        raw = merged
-    if raw.get("dataset_id") != path.name:
-        return None
-    partitions = raw.get("partitions")
-    if not isinstance(partitions, list) or not partitions:
-        return None
-    if any(not isinstance(item, dict) or not isinstance(item.get("path"), str) for item in partitions):
-        return None
-    return raw
-
-
-def legacy_lineage(manifest: Mapping[str, object]) -> set[str]:
-    """Dataset ids referenced by a legacy manifest, ignoring unknown shapes."""
-    values: list[object] = []
-    inputs = manifest.get("inputs")
-    if isinstance(inputs, dict):
-        values.extend(inputs.values())
-    for name in (
-        "daily_market_dataset_id",
-        "universe_dataset_id",
-        "ls_dataset_id",
-        "kis_supplement_dataset_id",
-        "market_panel_dataset_id",
-        "source_financial_dataset_id",
-    ):
-        value = manifest.get(name)
-        if isinstance(value, str):
-            values.append(value)
-    result: set[str] = set()
-    for value in values:
-        try:
-            dataset_kind_from_id(str(value))
-        except PITDataError:
-            continue
-        result.add(str(value))
-    return result
-
-
 def validated_current_directories(
     runtime: DataRuntime, registry: DatasetRegistry
 ) -> tuple[dict[str, str], set[str]]:
@@ -215,13 +154,8 @@ def prune_plan(
                     continue
                 upstream.add(input_id)
         except PITDataError as exc:
-            legacy = legacy_prunable_manifest(dataset_dir)
-            if legacy is None:
-                unreadable.append((dataset_dir, str(exc)))
-                unreadable_ids.add(dataset_dir.name)
-                continue
-            upstream = graph.setdefault(dataset_dir.name, set())
-            upstream.update(legacy_lineage(legacy))
+            unreadable.append((dataset_dir, str(exc)))
+            unreadable_ids.add(dataset_dir.name)
 
     registered_ids = set(current.values())
     if registered_ids & unreadable_ids:
@@ -371,11 +305,7 @@ def prune_datasets(
             if created_before_ts is not None and not _older_than(dataset_dir, created_before_ts):
                 continue
             try:
-                try:
-                    load_manifest(dataset_dir)
-                except PITDataError:
-                    if legacy_prunable_manifest(dataset_dir) is None:
-                        raise
+                load_manifest(dataset_dir)
                 shutil.rmtree(dataset_dir)
             except (PITDataError, OSError) as exc:
                 delete_failed += 1

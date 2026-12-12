@@ -1657,7 +1657,7 @@ def test_probe_fallback_preserves_manifest_and_ordering(tmp_path: Path) -> None:
             f"session={DAY1.isoformat()}/part.parquet": pl.DataFrame({"value": [1]}),
         },
     )
-    mixed_paths = list(dataset_partition_paths(good.path, allow_legacy=False))
+    mixed_paths = list(dataset_partition_paths(good.path))
     assert _probe_partition_sessions(mixed_paths) is None
     name, probe_sessions, by_session = _load_input_manifest(good.path, expected_kind="daily_market")
     assert probe_sessions == [DAY0, DAY1]
@@ -1716,7 +1716,7 @@ def test_probe_requires_physical_session_even_for_empty_hive_partition(tmp_path:
             f"session={DAY1}/part.parquet": pl.DataFrame({"instrument_id": ["KRX:A"]}),
         },
     )
-    paths = dataset_partition_paths(dataset.path, allow_legacy=False)
+    paths = dataset_partition_paths(dataset.path)
     assert _probe_partition_sessions(paths) is None
     assert _load_input_manifest(dataset.path, expected_kind="ordinary_universe") == (
         dataset.path.name, [DAY0, DAY1], dict(zip([DAY0, DAY1], paths, strict=True)),
@@ -1732,7 +1732,7 @@ def test_probe_preserves_empty_physical_session_validation(tmp_path: Path) -> No
         identity=DatasetIdentity("daily_market", DatasetLayer.SILVER, "test-v1", {}, {}),
         partitions={f"session={DAY0}/part.parquet": pl.DataFrame(schema={"session": pl.Date})},
     )
-    paths = dataset_partition_paths(dataset.path, allow_legacy=False)
+    paths = dataset_partition_paths(dataset.path)
     assert _probe_partition_sessions(paths) == {paths[0]: []}
     with pytest.raises(PITDataError, match="no unique session"):
         _load_input_manifest(dataset.path, expected_kind="daily_market")
