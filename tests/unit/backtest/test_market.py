@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 
 from src.backtest.market import MarketArrays, load_market_arrays
+from src.data.market_panel import _EXITS_SCHEMA
 from src.core.pit import PITDataError
 from tests.fixtures import publish_fixture_dataset, write_fixture_partition
 
@@ -70,7 +71,14 @@ def _mrow(session: date, instrument_id: str, **overrides: Any) -> dict[str, Any]
     return row
 
 
-def _write_panel(root: Path, name: str, rows: list[dict[str, Any]], schema: dict[str, Any] | None = None) -> Path:
+def _write_panel(
+    root: Path,
+    name: str,
+    rows: list[dict[str, Any]],
+    schema: dict[str, Any] | None = None,
+    *,
+    with_exits: bool = True,
+) -> Path:
     by_year: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         session = row["session"]
@@ -80,6 +88,9 @@ def _write_panel(root: Path, name: str, rows: list[dict[str, Any]], schema: dict
         f"year={year}/part.parquet": pl.DataFrame(by_year[year], schema=schema or _PANEL_SCHEMA)
         for year in sorted(by_year)
     }
+    if with_exits:
+        # The panel builder always lists the exit companion, empty when nothing exits.
+        partitions["instrument_exits.parquet"] = pl.DataFrame([], schema=_EXITS_SCHEMA)
     return publish_fixture_dataset(root, "market_panel", partitions, layer="gold", label=name).path
 
 

@@ -10,6 +10,7 @@ import numpy as np
 import polars as pl
 from numpy.typing import NDArray
 
+from src.data.market_panel import _EXITS_SCHEMA
 from src.research.cube import ResearchCube
 from tests.fixtures import publish_fixture_dataset, write_fixture_partition
 
@@ -93,6 +94,8 @@ def rewrite_synthetic_panel(panel: Path, rows: list[dict[str, Any]]) -> Path:
 def write_synthetic_panel(root: Path, name: str, rows: list[dict[str, Any]]) -> Path:
     """Publish a current-schema Gold ``market_panel`` dataset; ``name`` only labels its identity."""
     partitions = _panel_partitions(rows)
+    # The panel builder always lists the exit companion, empty when nothing exits.
+    partitions["instrument_exits.parquet"] = pl.DataFrame([], schema=_EXITS_SCHEMA)
     return publish_fixture_dataset(root, "market_panel", partitions, layer="gold", label=name).path
 
 

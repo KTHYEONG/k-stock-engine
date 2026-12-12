@@ -160,11 +160,17 @@ def test_non_session_pay_date_rolls_forward(tmp_path: Path) -> None:
     assert events.dividends_by_ex_session[0][0].dps_krw == 50
 
 
-def test_missing_exits_table_yields_no_events(tmp_path: Path) -> None:
-    panel = _write_panel(tmp_path / "gold", "market_panel_test", [_mrow(DAY0, "KRX:A")])
+def test_unlisted_exits_table_rejected(tmp_path: Path) -> None:
+    """A panel whose manifest omits the exit partition fails closed, even if an unlisted file is present."""
+    panel = _write_panel(tmp_path / "gold", "market_panel_test", [_mrow(DAY0, "KRX:A")], with_exits=False)
     arrays = load_market_arrays(panel_dir=panel, cache_root=tmp_path / "cache")
-    events = build_engine_events(arrays=arrays, panel_dir=panel, dividends=None)
-    assert events.exits_by_session == {}
+    with pytest.raises(PITDataError, match="not listed in the dataset manifest"):
+        build_engine_events(arrays=arrays, panel_dir=panel, dividends=None)
+    pl.DataFrame(
+        {"instrument_id": ["KRX:A"], "last_session": [DAY0], "last_close": [100], "exit_kind": ["delisted"]}
+    ).write_parquet(panel / "instrument_exits.parquet")
+    with pytest.raises(PITDataError, match="not listed in the dataset manifest"):
+        build_engine_events(arrays=arrays, panel_dir=panel, dividends=None)
 
 
 def test_unreadable_exits_table_rejected(tmp_path: Path) -> None:

@@ -95,11 +95,8 @@ def _exit_events(
         raise PITDataError(f"exit table verification failed: {panel_dir}") from exc
     exits_path = next((path for path in verified_paths if path.name == _EXIT_TABLE), None)
     if exits_path is None:
-        # Legacy manifests kept the exit companion outside ``partitions``.
-        legacy_path = panel_dir / _EXIT_TABLE
-        if not legacy_path.is_file():
-            return {}
-        exits_path = legacy_path
+        # The panel builder always lists the exit companion (empty when no exits); absence is corruption.
+        raise PITDataError(f"exit table is not listed in the dataset manifest: {panel_dir}")
     try:
         frame = pl.read_parquet(exits_path)
     except Exception as exc:
