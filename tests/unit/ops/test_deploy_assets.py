@@ -581,6 +581,8 @@ def test_deploy_gates_on_shared_windows_and_publishes_own() -> None:
         "--max-wait-s 5400; fi"
     )
     assert own < gate < text.index("vps_stage promote")
+    recheck = text.index("python -m src.ops.deploy_window --wait", gate)
+    assert gate < recheck < text.index("vps_stage promote")
     install = text.index("staging-$COMMIT_SHA/install_systemd.sh")
     publish = text.index("python -m src.ops.deploy_window --print-windows > ~/.config/vps-windows/.k-stock-engine.json.tmp")
     move = text.index("mv -f ~/.config/vps-windows/.k-stock-engine.json.tmp ~/.config/vps-windows/k-stock-engine.json")

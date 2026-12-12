@@ -198,6 +198,8 @@ jobs:
           docker run --rm --memory=512m --memory-swap=512m --cpus=0.5 -e TZ=Asia/Seoul ghcr.io/kthyeong/k-stock-engine:sha-$COMMIT_SHA uv run python -m src.ops.deploy_window --wait
           # Shared host calendar gate (cross-repo contract C3): wait out other projects' critical windows.
           if [ -x ~/.local/lib/vps-host/vps_window_gate.py ] || [ -f ~/.local/lib/vps-host/vps_window_gate.py ]; then python3 ~/.local/lib/vps-host/vps_window_gate.py --exclude-project k-stock-engine --wait --max-wait-s 5400; fi
+          # The shared wait can last up to 90 min and run into our own blackout: check it again.
+          docker run --rm --memory=512m --memory-swap=512m --cpus=0.5 -e TZ=Asia/Seoul ghcr.io/kthyeong/k-stock-engine:sha-$COMMIT_SHA uv run python -m src.ops.deploy_window --wait
           if [ "$LATEST_MAIN_SHA" != "$COMMIT_SHA" ]; then
             echo "SKIP: superseded by $LATEST_MAIN_SHA"
             rm -f ~/k-stock-engine/.deploy/vps-deploy-lib-$COMMIT_SHA.sh
