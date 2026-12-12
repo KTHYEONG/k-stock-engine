@@ -5,8 +5,11 @@ OnFailure=kse-alert@%n.service kse-morning-late.service
 
 [Service]
 Type=oneshot
+SuccessExitStatus=75
 WorkingDirectory=%h/k-stock-engine
 Environment=TZ=Asia/Seoul
 TimeoutStartSec=30min
 ExecStart=%h/.local/lib/kse/kse-run morning
 ExecStopPost=-/usr/bin/docker rm -f kse-morning
+# Exit 75 (KRX T-1 bars absent at the deadline) skips OnFailure and the late seal; the day's one NO_SEAL page comes from here.
+ExecStopPost=-/bin/sh -c '[ "$$EXIT_STATUS" = 75 ] || exit 0; exec systemctl --user start --no-block kse-alert@%n.service'

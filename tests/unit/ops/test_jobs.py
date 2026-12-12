@@ -408,7 +408,7 @@ def test_krx_never_arrives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     _morning_stubs(monkeypatch, calls, datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: calls.append("poll") or False)
     clock = _Clock(datetime(2026, 10, 8, 8, 54, tzinfo=KRX_TZ))
-    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 1
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     assert "decide" not in calls
     assert "shadow" not in calls
     assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"morning": "NO_DECISION"}
@@ -1096,6 +1096,26 @@ def test_morning_late_failure_pages_three_lines_once(tmp_path: Path, monkeypatch
     assert load_open_incidents(tmp_path) == {IncidentKind.NO_SEAL: DAY.isoformat()}
 
 
+def test_deferred_morning_pages_no_seal_once_without_failure_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.ops.alert_policy import IncidentKind, load_open_incidents
+
+    sender = _AlertRecorder()
+    _alert_sender(monkeypatch, sender)
+    deferred = str(jobs.DEFERRED_EXIT)
+    assert jobs.alert(tmp_path, unit="kse-morning.service", result="success", exit_status=deferred,
+                      journal_tail="krx_absent_at_deadline", now=_morning_now()) == 0
+    assert jobs.alert(tmp_path, unit="kse-auction-open.service", result="success", exit_status=deferred,
+                      journal_tail="", now=_morning_now()) == 0
+    assert _failures(tmp_path) == []
+    assert [subject for subject, _ in sender.calls] == ["[긴급][kse] 장전 매매 결정 미봉인"]
+    assert load_open_incidents(tmp_path) == {IncidentKind.NO_SEAL: DAY.isoformat()}
+    # The noon audit and a later late-seal failure reuse the same incident key: still one mail today.
+    assert _alert(tmp_path, "kse-morning-late.service", now=_morning_now() + timedelta(hours=2)) == 0
+    assert len(sender.calls) == 1
+
+
 def test_only_a_queued_critical_page_fails_the_alert_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _alert_sender(monkeypatch, None)
     assert _alert(tmp_path, "kse-morning.service") == 0
@@ -1598,7 +1618,8 @@ def test_morning_records_peak_rss(
 
         monkeypatch.setattr(jobs, "_shadow_phase" if mode == "shadow" else "_build_all", fail)
     clock = _Clock(_morning_now())
-    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == (0 if mode == "sealed" else 1)
+    expected = {"sealed": 0, "absent": jobs.DEFERRED_EXIT}.get(mode, 1)
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == expected
     event = json.loads((tmp_path / "ops/events/2026-10/2026-10-08.jsonl").read_text())
     assert event["metrics"]["peak_rss_mb"] == 123.5
 
@@ -2190,7 +2211,7 @@ def test_morning_build_never_reads_dbsec_sources(tmp_path: Path, monkeypatch: py
 
     monkeypatch.setattr(reconcile, "load_dbsec_session_rows", _forbidden)
 
-    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 1
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"morning": "NO_DECISION"}
     target = tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl"
     morning_event = next(
@@ -2288,7 +2309,7 @@ def test_morning_absent_krx_skips_relay(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(jobs, "_wait_for_krx", lambda *a, **k: jobs.KrxWait(False, 1, 0, None, False))
     monkeypatch.setattr(jobs, "_import_kind_relay", _raiser(AssertionError("relay must not run without KRX bars")))
     clock = _Clock(_morning_now())
-    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 1
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops/events/2026-10/2026-10-08.jsonl").read_text())
     assert event["outcome"] == "NO_DECISION"
     assert event["reason"] == "krx_absent_at_deadline"
@@ -2496,7 +2517,7 @@ def test_earlier_poll_error_then_clean_absence(tmp_path: Path, monkeypatch: pyte
 
     monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
     clock = _Clock(datetime(2026, 10, 8, 8, 54, tzinfo=KRX_TZ))
-    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 1
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert event["reason"] == "krx_absent_at_deadline"
     assert event["metrics"]["poll_errors"] == 1
@@ -2510,7 +2531,7 @@ def test_post_deadline_start_does_not_poll(tmp_path: Path, monkeypatch: pytest.M
     spy: list[str] = []
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: spy.append("poll") or False)
     clock = _Clock(datetime(2026, 10, 8, 9, 0, tzinfo=KRX_TZ))
-    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 1
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert event["reason"] == "krx_absent_at_deadline"
     assert event["metrics"]["polls"] == 0
@@ -2690,7 +2711,7 @@ def test_morning_late_krx_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     calls = _late_stubs(monkeypatch, None)
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
     now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
-    assert morning_late(tmp_path, today=DAY, now=lambda: now) == 1
+    assert morning_late(tmp_path, today=DAY, now=lambda: now) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("NO_DECISION", "krx_absent_late")
     assert "decide" not in calls

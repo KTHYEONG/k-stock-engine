@@ -19,6 +19,7 @@ REPO = Path(__file__).resolve().parents[3]
 SYSTEMD = REPO / "deploy" / "systemd"
 WRAPPER = REPO / "deploy" / "kse-run"
 INSTALLER = REPO / "deploy" / "install_systemd.sh"
+AWAITER = REPO / "deploy" / "kse-await-decision"
 FIXTURE = Path(__file__).parent / "fixtures" / "legacy_docker_argv.json"
 PINNED_LIB_SHA256 = "d3a0228685c6110b04cb6bb7f0dd20aafff24c2e1cf1adf2de7c7fb84660b191"
 IMAGE = "ghcr.io/kthyeong/k-stock-engine:latest"
@@ -295,7 +296,10 @@ def test_units_carry_no_docker_flags() -> None:
 def test_stop_post_matches_profile_name() -> None:
     for unit in UNIT_JOBS:
         text = (SYSTEMD / unit).read_text(encoding="utf-8")
-        stop = [line.strip() for line in text.splitlines() if line.strip().startswith("ExecStopPost=")]
+        stop = [
+            line.strip() for line in text.splitlines()
+            if line.strip().startswith("ExecStopPost=") and "docker rm -f" in line
+        ]
         assert len(stop) == 1, unit
         name = stop[0].split("docker rm -f", 1)[1].strip()
         assert name == _normalize(_unit_effective(unit))["scalars"]["name"], unit
@@ -439,6 +443,9 @@ def test_installer_atomically_installs_wrapper_and_discovers_timers(tmp_path: Pa
         assert os.fstat(old.fileno()).st_ino != target.stat().st_ino
     assert target.read_bytes() == WRAPPER.read_bytes()
     assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    awaiter = target_dir / "kse-await-decision"
+    assert awaiter.read_bytes() == AWAITER.read_bytes()
+    assert stat.S_IMODE(awaiter.stat().st_mode) == 0o755
     assert stat.S_IMODE(target_dir.stat().st_mode) == 0o700
     assert (home / ".cache/kis/.host-admission").is_file()
     assert stat.S_IMODE((home / "quant-secrets/kse-alert.env").stat().st_mode) == 0o600
@@ -481,6 +488,42 @@ def test_morning_failure_starts_late_seal_automatically() -> None:
     assert on_failure == [["kse-alert@%n.service", "kse-morning-late.service"]]
     late = (SYSTEMD / "kse-morning-late.service").read_text(encoding="utf-8")
     assert [line for line in late.splitlines() if line.startswith("OnFailure=")] == ["OnFailure=kse-alert@%n.service"]
+
+
+def test_every_service_treats_deferred_exit_as_success() -> None:
+    for path in sorted(SYSTEMD.glob("kse-*.service")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert lines.count("SuccessExitStatus=75") == 1, path.name
+
+
+def test_morning_deferral_pages_once_without_late_seal() -> None:
+    text = (SYSTEMD / "kse-morning.service").read_text(encoding="utf-8")
+    hooks = [line for line in text.splitlines() if line.startswith("ExecStopPost=") and "docker" not in line]
+    assert hooks == [
+        "ExecStopPost=-/bin/sh -c '[ \"$$EXIT_STATUS\" = 75 ] || exit 0; "
+        "exec systemctl --user start --no-block kse-alert@%n.service'"
+    ]
+    late = (SYSTEMD / "kse-morning-late.service").read_text(encoding="utf-8")
+    assert "ExecStopPost=-/bin/sh" not in late
+
+
+def test_auction_open_waits_for_sealed_decision_on_host() -> None:
+    text = (SYSTEMD / "kse-auction-open.service").read_text(encoding="utf-8")
+    conditions = [line for line in text.splitlines() if line.startswith("ExecCondition=")]
+    assert conditions == [
+        "ExecCondition=/bin/sh -c 'f=%h/.local/lib/kse/kse-await-decision; [ -f \"$$f\" ] || exit 0; "
+        "exec /usr/bin/python3 \"$$f\" --chain %h/k-stock-engine/data/state/kr_swing_2019_v1/decisions/chain.jsonl "
+        "--until 08:59'"
+    ]
+    tail = _normalize(_unit_effective("kse-auction-open.service"))["tail"]
+    assert "/app/data/state/kr_swing_2019_v1/decisions" in tail
+    tree = ast.parse(AWAITER.read_text(encoding="utf-8"))
+    roots = {
+        (node.module or "").split(".")[0] if isinstance(node, ast.ImportFrom) else alias.name.split(".")[0]
+        for node in ast.walk(tree) if isinstance(node, ast.Import | ast.ImportFrom)
+        for alias in node.names
+    }
+    assert roots <= set(sys.stdlib_module_names) | {"__future__"}
 
 
 def test_alert_drain_runs_only_with_queued_mail() -> None:

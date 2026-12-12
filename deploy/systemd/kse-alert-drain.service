@@ -4,6 +4,7 @@ OnFailure=kse-alert@%n.service
 
 [Service]
 Type=oneshot
+SuccessExitStatus=75
 WorkingDirectory=%h/k-stock-engine
 Environment=TZ=Asia/Seoul
 TimeoutStartSec=5min

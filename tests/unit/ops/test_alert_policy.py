@@ -189,6 +189,15 @@ def test_unit_classification(tmp_path: Path) -> None:
     ) == (IncidentKind.BACKUP_STALE,)
 
 
+def test_deferred_exit_pages_only_listed_units(tmp_path: Path) -> None:
+    assert unit_incidents("kse-morning.service", today=THU, data_root=tmp_path, exit_status="75") == (
+        IncidentKind.NO_SEAL,
+    )
+    assert unit_incidents("kse-morning.service", today=THU, data_root=tmp_path, exit_status="1") == ()
+    for unit in ("kse-morning-late.service", "kse-backup.service", "kse-auction-open.service"):
+        assert unit_incidents(unit, today=THU, data_root=tmp_path, exit_status="75") == ()
+
+
 def test_streak_unit_pages_only_at_threshold(tmp_path: Path) -> None:
     _fail(tmp_path, date(2026, 10, 7))
     _fail(tmp_path, THU)

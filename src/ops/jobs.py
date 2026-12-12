@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DBSEC_COLLECT_STEPS",
+    "DEFERRED_EXIT",
     "EVENING_COLLECT_STEPS",
     "EVENING_DEFERRED_BUILD_KINDS",
     "KRX_COLLECT_STEPS",
@@ -113,6 +114,8 @@ POLL_INTERVAL_S: Final = 60.0
 _DEADLINE_HOUR: Final = 8
 _DEADLINE_MINUTE: Final = 55
 _LATE_SEAL_HOUR: Final = 9
+# Host exit-code contract (C1): units list SuccessExitStatus=75, so a deferral never fires OnFailure.
+DEFERRED_EXIT: Final = 75
 MORNING_LOCK_RELPATH: Final = "ops/locks/morning.lock"
 MORNING_LATE_JOB: Final = "morning_late"
 PREBUILD_JOB: Final = "prebuild"
@@ -1145,7 +1148,8 @@ def _morning_impl(
                       "polls": wait.polls, "poll_errors": wait.poll_errors,
                       "last_poll_error": wait.last_error},
         )
-        return 1
+        # KRX simply had no T-1 bars: expected no-action (one NO_SEAL page via the unit hook); a raising poll pages.
+        return DEFERRED_EXIT if reason == "krx_absent_at_deadline" else 1
     result = _run_seal_phases(root, today=today, data_session=data_session, now=now, base_metrics=base_metrics)
     if result.outcome != "SEALED" or result.sealed_at is None:
         _record(root, "morning", result.outcome, today, _aware(now()),
@@ -1270,7 +1274,7 @@ def morning_late(data_root: Path, *, today: date, now: Callable[[], datetime]) -
                     metrics={"data_session": data_session.isoformat(), "wait_s": wait_s, "late": True,
                              "rerun_of": rerun_of, "peak_rss_mb": _peak_rss_mb(),
                              "node_peak_rss_mb": {}})
-            return 1
+            return DEFERRED_EXIT
         base_metrics: dict[str, object] = {
             "data_session": data_session.isoformat(), "rerun_of": rerun_of,
             "late": True, "wait_s": wait_s,
@@ -1740,13 +1744,15 @@ def alert(data_root: Path, *, unit: str, result: str, exit_status: str, journal_
     today = moment.astimezone(KRX_TZ).date()
     sender, secrets = _alert_sender()
     _drain_best_effort(sender, _alerts_dir(root), secrets, moment)
-    try:
-        record_unit_failure(root, unit=unit, result=result, exit_status=exit_status,
-                            cause=failure_cause(redact(journal_tail, secrets)), now=moment)
-    except OSError:
-        _LOG.debug("[OPS] failure ledger append failed")
+    if exit_status != str(DEFERRED_EXIT):
+        # A deferral (host contract C1) is expected no-action, so it never enters the failure ledger or a streak.
+        try:
+            record_unit_failure(root, unit=unit, result=result, exit_status=exit_status,
+                                cause=failure_cause(redact(journal_tail, secrets)), now=moment)
+        except OSError:
+            _LOG.debug("[OPS] failure ledger append failed")
     critical = _heartbeat_critical(root, today) if unit == "kse-daily-audit.service" else []
-    kinds = unit_incidents(unit, today=today, data_root=root, audit_critical=critical)
+    kinds = unit_incidents(unit, today=today, data_root=root, audit_critical=critical, exit_status=exit_status)
     if not kinds:
         _LOG.info("[OPS] command=alert unit=%s class=SILENT result=%s", unit, result)
         return 0

@@ -4,8 +4,11 @@ OnFailure=kse-alert@%n.service
 
 [Service]
 Type=oneshot
+SuccessExitStatus=75
 WorkingDirectory=%h/k-stock-engine
 Environment=TZ=Asia/Seoul
 TimeoutStartSec=30min
+# Skip (no container, no failure) unless today's decision is sealed; 08:59 is the last pre-open snapshot.
+ExecCondition=/bin/sh -c 'f=%h/.local/lib/kse/kse-await-decision; [ -f "$$f" ] || exit 0; exec /usr/bin/python3 "$$f" --chain %h/k-stock-engine/data/state/kr_swing_2019_v1/decisions/chain.jsonl --until 08:59'
 ExecStart=%h/.local/lib/kse/kse-run auction-open
 ExecStopPost=-/usr/bin/docker rm -f kse-auction-open

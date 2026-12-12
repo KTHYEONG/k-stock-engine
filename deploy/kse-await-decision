@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""ExecCondition for kse-auction-open: run only once today's execution decision is sealed (stdlib only).
+
+Exit 0 = start the unit (decision sealed for today, or this check itself failed: the container then decides
+exactly as before). Exit 1 = skip the unit without failure (host contract C1): no morning seal job is still
+running and no decision exists, or the wait reached --until.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Sequence
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+KST = ZoneInfo("Asia/Seoul")
+RUN = 0
+SKIP = 1
+SEAL_UNITS = ("kse-morning.service", "kse-morning-late.service")
+BUSY_STATES = frozenset({"active", "activating", "reloading", "deactivating"})
+IDLE_POLLS_TO_SKIP = 2
+
+
+def decision_sealed(chain: Path, today: date) -> bool:
+    """True when the last line of the decision chain executes on ``today``."""
+    if not chain.is_file():
+        return False
+    last = ""
+    with chain.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                last = line
+    if not last:
+        return False
+    return str(json.loads(last).get("execution_session")) == today.isoformat()
+
+
+def seal_running(units: Sequence[str] = SEAL_UNITS) -> bool:
+    """True while any morning seal unit is active or starting."""
+    out = subprocess.run(  # noqa: S603
+        ["systemctl", "--user", "show", "-p", "ActiveState", "--value", *units],  # noqa: S607
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout
+    return any(state.strip() in BUSY_STATES for state in out.splitlines())
+
+
+def await_decision(
+    chain: Path,
+    *,
+    until: tuple[int, int],
+    poll_s: float,
+    now: Callable[[], datetime],
+    sleep: Callable[[float], None],
+    running: Callable[[], bool],
+) -> tuple[int, str]:
+    """Poll until the decision is sealed (RUN) or there is nothing left to wait for (SKIP)."""
+    idle = 0
+    while True:
+        moment = now().astimezone(KST)
+        if decision_sealed(chain, moment.date()):
+            return RUN, "decision_sealed"
+        if (moment.hour, moment.minute) >= until:
+            return SKIP, "wait_until_passed"
+        idle = 0 if running() else idle + 1
+        if idle >= IDLE_POLLS_TO_SKIP:
+            # Re-read once: the seal may have finished between the chain read and the unit-state read.
+            if decision_sealed(chain, now().astimezone(KST).date()):
+                return RUN, "decision_sealed"
+            return SKIP, "no_decision_seal_idle"
+        sleep(poll_s)
+
+
+def _hhmm(value: str) -> tuple[int, int]:
+    hours, minutes = value.split(":")
+    parsed = (int(hours), int(minutes))
+    if not (0 <= parsed[0] < 24 and 0 <= parsed[1] < 60):
+        raise argparse.ArgumentTypeError(f"bad HH:MM {value!r}")
+    return parsed
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="kse-await-decision")
+    parser.add_argument("--chain", type=Path, required=True)
+    parser.add_argument("--until", type=_hhmm, required=True, help="Asia/Seoul HH:MM after which the unit is skipped")
+    parser.add_argument("--poll-s", type=float, default=15.0)
+    args = parser.parse_args(argv)
+    try:
+        code, reason = await_decision(
+            args.chain, until=args.until, poll_s=args.poll_s,
+            now=lambda: datetime.now(KST), sleep=time.sleep, running=seal_running,
+        )
+    except Exception as exc:  # fail open: the container applies the same rule and records the outcome
+        print(f"[SYS] kse-await-decision status=ERROR error={type(exc).__name__} action=run", file=sys.stderr)
+        return RUN
+    status = "RUN" if code == RUN else "SKIP"
+    print(f"[SYS] kse-await-decision status={status} reason={reason}", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

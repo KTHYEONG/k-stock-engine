@@ -73,8 +73,8 @@ class PageText:
 PAGE_TEXT: Final[Mapping[IncidentKind, PageText]] = MappingProxyType({
     IncidentKind.NO_SEAL: PageText(
         summary="장전 매매 결정 미봉인",
-        what="오늘 장 시작 전 매매 결정이 봉인되지 않았습니다. 오늘치 결정 체인과 섀도 원장(shadow ledger) 기록이 비어 있습니다. 09시 이후 봉인은 늦은 봉인(late_seal)으로만 기록됩니다.",
-        auto_action="늦은 봉인(morning-late)은 아침 봉인이 실패했을 때만 자동 실행됩니다. 오늘 아침 작업이 아예 시작되지 않았거나, 아침 봉인과 늦은 봉인 모두 결정을 만들지 못했을 수 있습니다.",
+        what="오늘 장 시작 전 매매 결정이 봉인되지 않았습니다. 오늘치 결정 체인과 섀도 원장(shadow ledger) 기록이 비어 있습니다. 09시 이후 봉인은 늦은 봉인(late_seal)으로만 기록됩니다. 가장 흔한 원인은 08시 55분 마감까지 KRX 전일 데이터가 없던 경우(events의 morning reason=krx_absent_at_deadline)입니다.",
+        auto_action="늦은 봉인(morning-late)은 아침 봉인이 실패했을 때만 자동 실행됩니다. KRX 전일 데이터가 마감까지 없으면 늦은 봉인과 장전 동시호가 수집은 자동으로 건너뛰고 이 알림만 한 번 보냅니다. 결정이 없으므로 주문도 없습니다.",
         next_step="kse-morning.timer가 오늘 실행됐는지, 오늘 events의 morning 및 morning_late 기록을 확인하세요. 그다음 kse-morning-late 로그에서 원인(KRX 지연, 결정 체인 손상, 메모리 부족 등)을 고친 뒤 kse-morning-late를 다시 실행하세요.",
     ),
     IncidentKind.PRESEAL_BLOCKED: PageText(
@@ -132,6 +132,11 @@ class AlertPolicy:
     recovery_units: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({"kse-morning.service": "kse-morning-late.service"})
     )
+    # Units whose deferred exit (host contract C1, exit 75) is itself the day's one critical page.
+    deferred_units: Mapping[str, IncidentKind] = field(
+        default_factory=lambda: MappingProxyType({"kse-morning.service": IncidentKind.NO_SEAL})
+    )
+    deferred_exit_status: str = "75"
     critical_units: Mapping[str, IncidentKind] = field(
         default_factory=lambda: MappingProxyType({
             "kse-morning-late.service": IncidentKind.NO_SEAL,
@@ -326,9 +331,17 @@ def unit_incidents(
     today: date,
     data_root: Path,
     audit_critical: Collection[str] = (),
+    exit_status: str = "",
     policy: AlertPolicy = DEFAULT_ALERT_POLICY,
 ) -> tuple[IncidentKind, ...]:
-    """Critical incidents implied by one unit failure already recorded in the failure ledger."""
+    """Critical incidents implied by one unit failure already recorded in the failure ledger.
+
+    A deferred exit (``policy.deferred_exit_status``) pages only for ``policy.deferred_units`` and is
+    otherwise silent: it is expected no-action, not a failure.
+    """
+    if exit_status == policy.deferred_exit_status:
+        deferred = policy.deferred_units.get(unit)
+        return (deferred,) if deferred is not None else ()
     if unit in policy.recovery_units:
         return ()
     critical = policy.critical_units.get(unit)
