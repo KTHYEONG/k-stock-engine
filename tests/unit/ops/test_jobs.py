@@ -665,7 +665,7 @@ def test_backup_gc_lock_timeout_is_degraded(tmp_path: Path, monkeypatch: pytest.
     timeout_payload = json.dumps({"error": "lock timeout", "lock": "/run/quant-gdrive.lock"}) + "\n"
     monkeypatch.setattr(jobs.subprocess, "run",
                         lambda command, **kwargs: subprocess.CompletedProcess(command, 75, stdout=timeout_payload))
-    assert backup_gc(tmp_path, now=_morning_now()) == 1
+    assert backup_gc(tmp_path, now=_morning_now()) == jobs.DEFERRED_EXIT
     assert reasons == ["backup-gc:DEGRADED:lock_timeout"]
 
 

@@ -7,7 +7,8 @@ Type=oneshot
 SuccessExitStatus=75
 WorkingDirectory=%h/k-stock-engine
 Environment=TZ=Asia/Seoul
-TimeoutStartSec=2h30min
+TimeoutStartSec=3h30min
 ExecStartPre=/usr/bin/touch %t/quant-gdrive.lock
-ExecStart=%h/.local/lib/kse/kse-run backup-gc
+# Heavy-I/O lock (C2) is taken before the container takes the Drive lock (C2a order).
+ExecStart=%h/.local/lib/kse/kse-heavy-io %h/.local/lib/kse/kse-run backup-gc
 ExecStopPost=-/usr/bin/docker rm -f kse-backup-gc

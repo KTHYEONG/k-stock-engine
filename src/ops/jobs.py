@@ -1566,7 +1566,7 @@ def backup_gc(data_root: Path, *, now: datetime) -> int:
     sources = {name: _gc_source_metrics(value) for name, value in report.items()}
     if returncode == _BACKUP_LOCK_TIMEOUT_RC:
         _record(root, "backup-gc", "DEGRADED", run_date, moment, reason="lock_timeout", metrics={"sources": sources})
-        return 1
+        return DEFERRED_EXIT
     failed = sorted(name for name, value in report.items() if "error" in value)
     if returncode != 0 or failed:
         reason = "source_error" if failed else f"rc_{returncode}"

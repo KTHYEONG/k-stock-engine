@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run a batch command under the host-wide heavy-I/O lock (cross-repo contract C2).
+# Lock order (C2a): take this lock before quant-gdrive.lock, never while holding it.
+# Exit 75 (C1 deferred) when the lock stays busy for VPS_HEAVY_IO_WAIT_S seconds.
+set -euo pipefail
+
+[[ "$#" -gt 0 ]] || { printf '[SYS] kse-heavy-io status=USAGE\n' >&2; exit 64; }
+
+LOCK="/run/user/$(id -u)/vps-heavy-io.lock"
+if [[ -n "${KSE_HEAVY_IO_LOCK-}" ]]; then
+  LOCK="$KSE_HEAVY_IO_LOCK"
+fi
+WAIT_S="${VPS_HEAVY_IO_WAIT_S:-3600}"
+
+exec 9>>"$LOCK"
+if ! flock -w "$WAIT_S" 9; then
+  printf '[SYS] kse-heavy-io status=heavy_io_busy lock=%s wait_s=%s cmd=%s\n' "$LOCK" "$WAIT_S" "${1##*/}" >&2
+  exit 75
+fi
+printf '[SYS] kse-heavy-io status=ACQUIRED cmd=%s\n' "${1##*/}" >&2
+exec "$@"

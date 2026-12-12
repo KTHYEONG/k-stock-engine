@@ -20,6 +20,9 @@ SYSTEMD = REPO / "deploy" / "systemd"
 WRAPPER = REPO / "deploy" / "kse-run"
 INSTALLER = REPO / "deploy" / "install_systemd.sh"
 AWAITER = REPO / "deploy" / "kse-await-decision"
+HEAVY_IO_SCRIPT = REPO / "deploy" / "kse-heavy-io"
+HEAVY_IO = "%h/.local/lib/kse/kse-heavy-io "
+BACKUP_DRIVE_FLOCK = "/usr/bin/flock -E 75 -w 7200 %t/quant-gdrive.lock "
 FIXTURE = Path(__file__).parent / "fixtures" / "legacy_docker_argv.json"
 PINNED_LIB_SHA256 = "d3a0228685c6110b04cb6bb7f0dd20aafff24c2e1cf1adf2de7c7fb84660b191"
 IMAGE = "ghcr.io/kthyeong/k-stock-engine:latest"
@@ -71,9 +74,12 @@ def _unit_effective(unit: str, home: str = "/tmp/fakehome") -> list[str]:  # noq
         assert shell[:2] == ["/bin/sh", "-c"]
         start = shell[2].split(" | ", 1)[1]
     elif unit == "kse-backup.service":
-        prefix = "/usr/bin/flock -w 7200 %t/quant-gdrive.lock "
+        prefix = HEAVY_IO + BACKUP_DRIVE_FLOCK
         assert start.startswith(prefix)
         start = start.removeprefix(prefix)
+    elif unit == "kse-backup-gc.service":
+        assert start.startswith(HEAVY_IO)
+        start = start.removeprefix(HEAVY_IO)
     tokens = shlex.split(start)
     assert tokens[0] == "%h/.local/lib/kse/kse-run"
     assert tokens[1] == UNIT_JOBS[unit]
@@ -376,7 +382,8 @@ def test_resource_overrides_preserved() -> None:
 
 def test_backup_keeps_drive_flock() -> None:
     start = _exec_start((SYSTEMD / "kse-backup.service").read_text(encoding="utf-8"))
-    assert start.startswith("ExecStart=/usr/bin/flock -w 7200 %t/quant-gdrive.lock ")
+    # Heavy-I/O lock strictly before the Drive lock (contract C2a), both deferring with 75 on timeout.
+    assert start.startswith("ExecStart=" + HEAVY_IO + BACKUP_DRIVE_FLOCK)
     assert _normalize(_unit_effective("kse-backup.service"))["tail"][-2:] == ["backup", "--no-lock"]
 
 
@@ -443,9 +450,10 @@ def test_installer_atomically_installs_wrapper_and_discovers_timers(tmp_path: Pa
         assert os.fstat(old.fileno()).st_ino != target.stat().st_ino
     assert target.read_bytes() == WRAPPER.read_bytes()
     assert stat.S_IMODE(target.stat().st_mode) == 0o755
-    awaiter = target_dir / "kse-await-decision"
-    assert awaiter.read_bytes() == AWAITER.read_bytes()
-    assert stat.S_IMODE(awaiter.stat().st_mode) == 0o755
+    for helper in (AWAITER, HEAVY_IO_SCRIPT):
+        installed = target_dir / helper.name
+        assert installed.read_bytes() == helper.read_bytes()
+        assert stat.S_IMODE(installed.stat().st_mode) == 0o755
     assert stat.S_IMODE(target_dir.stat().st_mode) == 0o700
     assert (home / ".cache/kis/.host-admission").is_file()
     assert stat.S_IMODE((home / "quant-secrets/kse-alert.env").stat().st_mode) == 0o600
@@ -526,6 +534,59 @@ def test_auction_open_waits_for_sealed_decision_on_host() -> None:
     assert roots <= set(sys.stdlib_module_names) | {"__future__"}
 
 
+def test_heavy_io_wraps_only_backup_units_with_room_for_the_wait() -> None:
+    wrapped = sorted(path.name for path in _services() if HEAVY_IO.strip() in _exec_start(path.read_text("utf-8")))
+    assert wrapped == ["kse-backup-gc.service", "kse-backup.service"]
+    assert "TimeoutStartSec=4h" in (SYSTEMD / "kse-backup.service").read_text(encoding="utf-8").splitlines()
+    assert "TimeoutStartSec=3h30min" in (SYSTEMD / "kse-backup-gc.service").read_text(encoding="utf-8").splitlines()
+    text = HEAVY_IO_SCRIPT.read_text(encoding="utf-8")
+    assert 'LOCK="/run/user/$(id -u)/vps-heavy-io.lock"' in text
+    assert 'WAIT_S="${VPS_HEAVY_IO_WAIT_S:-3600}"' in text
+
+
+def _heavy_io(lock: Path, *argv: str, wait_s: str = "0") -> subprocess.CompletedProcess[str]:
+    env = {"PATH": "/usr/bin:/bin", "KSE_HEAVY_IO_LOCK": str(lock), "VPS_HEAVY_IO_WAIT_S": wait_s}
+    return subprocess.run(  # noqa: S603
+        ["/bin/bash", str(HEAVY_IO_SCRIPT), *argv], capture_output=True, text=True, env=env, check=False,
+    )
+
+
+def test_heavy_io_runs_command_holding_the_lock(tmp_path: Path) -> None:
+    lock = tmp_path / "heavy.lock"
+    probe = "flock -n \"$0\" true && echo free || echo held"
+    result = _heavy_io(lock, "/bin/sh", "-c", f"{probe}; exit 7", str(lock))
+    assert result.returncode == 7
+    assert result.stdout.strip() == "held"
+    assert "status=ACQUIRED" in result.stderr
+
+
+def test_heavy_io_busy_defers_with_75(tmp_path: Path) -> None:
+    lock = tmp_path / "heavy.lock"
+    with lock.open("a") as handle:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        result = _heavy_io(lock, "/bin/true")
+    assert result.returncode == 75
+    assert "status=heavy_io_busy" in result.stderr
+    assert _heavy_io(lock).returncode == 64
+
+
+def test_deploy_gates_on_shared_windows_and_publishes_own() -> None:
+    text = (REPO / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+    own = text.index("python -m src.ops.deploy_window --wait")
+    gate = text.index(
+        "if [ -x ~/.local/lib/vps-host/vps_window_gate.py ] || [ -f ~/.local/lib/vps-host/vps_window_gate.py ]; "
+        "then python3 ~/.local/lib/vps-host/vps_window_gate.py --exclude-project k-stock-engine --wait "
+        "--max-wait-s 5400; fi"
+    )
+    assert own < gate < text.index("vps_stage promote")
+    install = text.index("staging-$COMMIT_SHA/install_systemd.sh")
+    publish = text.index("python -m src.ops.deploy_window --print-windows > ~/.config/vps-windows/.k-stock-engine.json.tmp")
+    move = text.index("mv -f ~/.config/vps-windows/.k-stock-engine.json.tmp ~/.config/vps-windows/k-stock-engine.json")
+    assert install < publish < move
+
+
 def test_alert_drain_runs_only_with_queued_mail() -> None:
     text = (SYSTEMD / "kse-alert-drain.service").read_text(encoding="utf-8")
     conditions = [line for line in text.splitlines() if line.startswith("ExecCondition=")]
@@ -577,7 +638,7 @@ def test_units_are_safe_by_construction() -> None:
                     assert path.name in ("kse-backup.service", "kse-backup-gc.service")
                     assert ":ro" in mount
             if path.name == "kse-backup.service":
-                assert _exec_start(text).startswith("ExecStart=/usr/bin/flock -w 7200 %t/quant-gdrive.lock ")
+                assert _exec_start(text).startswith("ExecStart=" + HEAVY_IO + BACKUP_DRIVE_FLOCK)
                 assert norm["tail"][-2:] == ["backup", "--no-lock"]
             assert f"ExecStopPost=-/usr/bin/docker rm -f {norm['scalars']['name']}" in text
 

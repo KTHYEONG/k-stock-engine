@@ -56,3 +56,26 @@ def test_main_exit_codes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(window.time, "sleep", calls.append)
     assert main(["--wait"]) == 0
     assert len(calls) == 1
+
+
+def test_windows_payload_mirrors_blackouts(capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+
+    payload = window.windows_payload()
+    assert payload["project"] == "k-stock-engine"
+    windows = payload["windows"]
+    assert isinstance(windows, list)
+    assert len({item["name"] for item in windows}) == len(window.BLACKOUTS) == len(windows)
+    for item, (start, end) in zip(windows, window.BLACKOUTS, strict=True):
+        assert (item["tz"], item["days"]) == ("Asia/Seoul", "weekdays")
+        assert (item["start"], item["end"]) == (start.strftime("%H:%M"), end.strftime("%H:%M"))
+        hour, minute = (int(part) for part in item["start"].split(":"))
+        assert in_blackout(_at(8, hour, minute)) is True
+    assert main(["--print-windows"]) == 0
+    assert json.loads(capsys.readouterr().out) == payload
+
+
+def test_windows_payload_rejects_unnamed_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(window, "BLACKOUT_NAMES", ("only_one",))
+    with pytest.raises(ValueError, match="BLACKOUT_NAMES"):
+        window.windows_payload()

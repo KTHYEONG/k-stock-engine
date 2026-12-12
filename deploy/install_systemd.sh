@@ -20,9 +20,11 @@ install -d -m 700 "${HOME}/.local/lib/kse"
 _TMP_RUN="$(mktemp "${HOME}/.local/lib/kse/.kse-run.XXXXXX")"
 install -m 0755 "${SRC_DIR}/../kse-run" "${_TMP_RUN}"
 mv -f "${_TMP_RUN}" "${HOME}/.local/lib/kse/kse-run"
-_TMP_AWAIT="$(mktemp "${HOME}/.local/lib/kse/.kse-await-decision.XXXXXX")"
-install -m 0755 "${SRC_DIR}/../kse-await-decision" "${_TMP_AWAIT}"
-mv -f "${_TMP_AWAIT}" "${HOME}/.local/lib/kse/kse-await-decision"
+for helper in kse-await-decision kse-heavy-io; do
+  _TMP_HELPER="$(mktemp "${HOME}/.local/lib/kse/.${helper}.XXXXXX")"
+  install -m 0755 "${SRC_DIR}/../${helper}" "${_TMP_HELPER}"
+  mv -f "${_TMP_HELPER}" "${HOME}/.local/lib/kse/${helper}"
+done
 cp "${SRC_DIR}"/kse-*.timer "${SRC_DIR}"/kse-*.service "${DEST_DIR}/"
 # The 2026-10-13 OOM hotfix drop-in pinned a local image and bypassed kse-run; its memory fix (7549e46) ships in :latest.
 rm -f "${DEST_DIR}/kse-backup.service.d/90-lake-backup-memory.conf"
