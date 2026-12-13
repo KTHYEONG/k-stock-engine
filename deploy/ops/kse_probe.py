@@ -21,6 +21,18 @@ from typing import Any
 
 import polars as pl
 
+# Mirrors src.ops.jobs.DBSEC_COLLECT_STEPS; the probe runs as a standalone script, so a test pins the two.
+DBSEC_STEPS = frozenset(
+    {
+        "dbsec_ticker_master",
+        "dbsec_daily_chart",
+        "dbsec_closing_bar",
+        "ls_quote_master",
+        "ls_daily_quote",
+        "dbsec_series_chart",
+    }
+)
+
 WIN = sys.argv[1] if len(sys.argv) > 1 else "OPEN"
 DOVR = sys.argv[2] if len(sys.argv) > 2 else ""
 REPO = os.environ.get("KSE_APP_ROOT", "/app")
@@ -216,7 +228,7 @@ def collect_rows(cd: str) -> Any:
         bad = [k for k, v in steps.items() if v.get("status") != "complete" or v.get("pending_left")]
         st = (
             "PASS"
-            if e["outcome"] == "OK" and not bad and len(steps) == 3
+            if e["outcome"] == "OK" and not bad and set(steps) == DBSEC_STEPS
             else (
                 "WARN"
                 if e["outcome"] == "DEGRADED" and e["reason"].startswith(("incomplete:", "reconcile:"))

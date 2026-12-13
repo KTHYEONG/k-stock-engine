@@ -1089,3 +1089,15 @@ def test_a1_wiring_uses_verdict_in_both_branches() -> None:
     assert text.count('"A1",\n            a1_verdict(') == 1
     assert text.count('"A1",\n        a1_verdict(') == 1
     assert "critical=criticals" in text
+
+
+def test_kse_probe_dbsec_steps_match_collect_steps() -> None:
+    from src.ops.jobs import DBSEC_COLLECT_STEPS
+
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"), filename=str(PROBE))
+    node = next(
+        n for n in tree.body
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DBSEC_STEPS" for t in n.targets)
+    )
+    assert isinstance(node.value, ast.Call)
+    assert set(ast.literal_eval(node.value.args[0])) == set(DBSEC_COLLECT_STEPS)
