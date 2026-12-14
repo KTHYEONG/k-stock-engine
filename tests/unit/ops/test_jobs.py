@@ -74,6 +74,14 @@ def _healthy_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jobs, "require_headroom", lambda **kwargs: None)
 
 
+@pytest.fixture(autouse=True)
+def _research_context_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seal runs resolve the research cube once; unit tests never reach real datasets."""
+    import src.research.cli as research_cli
+
+    monkeypatch.setattr(research_cli, "_decide_context", lambda args, tail: SimpleNamespace(stub=True))
+
+
 def test_holiday_is_clean_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _trading(monkeypatch, False)
     calls: list[str] = []
@@ -366,9 +374,9 @@ def _morning_stubs(
     monkeypatch.setattr(jobs, "_previous_session", lambda day: date(2026, 10, 7))
     monkeypatch.setattr(jobs, "_build_all", lambda root, **kwargs: calls.append("build"))
     monkeypatch.setattr(
-        jobs, "_decide_phase", lambda root: calls.append("decide") or ["2026-10-07"]
+        jobs, "_decide_phase", lambda root, **kwargs: calls.append("decide") or ["2026-10-07"]
     )
-    monkeypatch.setattr(jobs, "_shadow_phase", lambda root: calls.append("shadow"))
+    monkeypatch.setattr(jobs, "_shadow_phase", lambda root, **kwargs: calls.append("shadow"))
     monkeypatch.setattr(jobs, "_sealed_at_for", lambda decisions, execution: sealed_at)
 
 
@@ -831,12 +839,12 @@ def test_run_refresh_and_research_wiring(tmp_path: Path, monkeypatch: pytest.Mon
     base = jobs._models_base(tmp_path / "spec.toml", tmp_path)
     assert base.name == "i" * 16
 
-    monkeypatch.setattr(research_cli, "_run_decide", lambda args: {"sealed": ["2026-10-07"], "extra": 1})
+    monkeypatch.setattr(research_cli, "_run_decide", lambda args, **kwargs: {"sealed": ["2026-10-07"], "extra": 1})
     assert jobs._decide_phase(tmp_path) == ["2026-10-07"]
-    monkeypatch.setattr(research_cli, "_run_decide", lambda args: {"sealed": "oops"})
+    monkeypatch.setattr(research_cli, "_run_decide", lambda args, **kwargs: {"sealed": "oops"})
     assert jobs._decide_phase(tmp_path) == []
     shadowed: list[str] = []
-    monkeypatch.setattr(research_cli, "_run_shadow", lambda args: shadowed.append("shadow"))
+    monkeypatch.setattr(research_cli, "_run_shadow", lambda args, **kwargs: shadowed.append("shadow"))
     jobs._shadow_phase(tmp_path)
     assert shadowed == ["shadow"]
 
@@ -984,7 +992,7 @@ def test_shadow_failure_is_degraded_after_seal(tmp_path: Path, monkeypatch: pyte
     _morning_stubs(monkeypatch, [], _morning_now())
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
 
-    def fail(_: Path) -> None:
+    def fail(_: Path, **kwargs: object) -> None:
         raise PITDataError("shadow changed")
 
     monkeypatch.setattr(jobs, "_shadow_phase", fail)
@@ -2231,11 +2239,11 @@ def test_morning_records_stale_investor_flow(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(jobs, "_build_all", lambda root, **kwargs: calls.append("build"))
     freshness = (FlowFreshness(date(2026, 10, 7), 100, 90, 10, 10, 0.10),)
 
-    def _stale(root: Path) -> list[str]:
+    def _stale(root: Path, **kwargs: object) -> list[str]:
         raise StaleInvestorFlowError(freshness)
 
     monkeypatch.setattr(jobs, "_decide_phase", _stale)
-    monkeypatch.setattr(jobs, "_shadow_phase", lambda root: calls.append("shadow"))
+    monkeypatch.setattr(jobs, "_shadow_phase", lambda root, **kwargs: calls.append("shadow"))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
     clock = _Clock(_morning_now())
     assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 1
@@ -2441,8 +2449,8 @@ def _late_stubs(monkeypatch: pytest.MonkeyPatch, sealed_at: datetime | None) -> 
     _healthy_guard(monkeypatch)
     monkeypatch.setattr(jobs, "_previous_session", lambda day: date(2026, 10, 7))
     monkeypatch.setattr(jobs, "_build_all", lambda root, **kwargs: calls.append("build"))
-    monkeypatch.setattr(jobs, "_decide_phase", lambda root: calls.append("decide") or ["2026-10-07"])
-    monkeypatch.setattr(jobs, "_shadow_phase", lambda root: calls.append("shadow"))
+    monkeypatch.setattr(jobs, "_decide_phase", lambda root, **kwargs: calls.append("decide") or ["2026-10-07"])
+    monkeypatch.setattr(jobs, "_shadow_phase", lambda root, **kwargs: calls.append("shadow"))
     def _sealed(decisions: object, execution: object) -> datetime | None:
         return sealed_at if "decide" in calls else None
 
@@ -2456,8 +2464,8 @@ def _late_stubs_sealed(monkeypatch: pytest.MonkeyPatch, sealed_at: datetime) -> 
     _healthy_guard(monkeypatch)
     monkeypatch.setattr(jobs, "_previous_session", lambda day: date(2026, 10, 7))
     monkeypatch.setattr(jobs, "_build_all", lambda root, **kwargs: calls.append("build"))
-    monkeypatch.setattr(jobs, "_decide_phase", lambda root: calls.append("decide") or ["2026-10-07"])
-    monkeypatch.setattr(jobs, "_shadow_phase", lambda root: calls.append("shadow"))
+    monkeypatch.setattr(jobs, "_decide_phase", lambda root, **kwargs: calls.append("decide") or ["2026-10-07"])
+    monkeypatch.setattr(jobs, "_shadow_phase", lambda root, **kwargs: calls.append("shadow"))
     monkeypatch.setattr(jobs, "_sealed_at_for", lambda decisions, execution: sealed_at)
     return calls
 
@@ -3176,7 +3184,7 @@ def test_failure_metrics_carry_phase_peaks_for_phases_run(tmp_path: Path, monkey
     monkeypatch.setattr(jobs, "_build_all", lambda root, **k: _report_with_peaks({}))
     _stub_phase_peaks(monkeypatch, {"build": 512.0})
 
-    def _boom(root: Path) -> None:
+    def _boom(root: Path, **kwargs: object) -> None:
         raise PITDataError("decide failed")
 
     monkeypatch.setattr(jobs, "_decide_phase", _boom)
@@ -3750,3 +3758,81 @@ def test_main_dispatches_collect_close(tmp_path: Path, monkeypatch: pytest.Monke
 
     assert main(["--data-root", str(tmp_path), "--date", "2026-10-08", "collect-close"]) == 0
     assert seen == ["close"]
+
+
+def _resolve_once_stubs(monkeypatch: pytest.MonkeyPatch, decide_error: BaseException | None = None,
+                        shadow_error: BaseException | None = None) -> list[object]:
+    seen: list[object] = []
+    monkeypatch.setattr(jobs, "_build_all", lambda root, **kwargs: None)
+    monkeypatch.setattr(jobs, "_collect_kis_master", lambda root, *, now: {"status": "ok"})
+    monkeypatch.setattr(jobs, "_import_kind_relay", lambda root, *, now: [])
+    monkeypatch.setattr(jobs, "_sealed_at_for", lambda decisions, execution: _morning_now())
+
+    def _decide(root: Path, *, resolved: object = None) -> list[str]:
+        seen.append(resolved)
+        if decide_error is not None:
+            raise decide_error
+        return ["2026-10-08"]
+
+    def _shadow(root: Path, *, resolved: object = None) -> None:
+        seen.append(resolved)
+        if shadow_error is not None:
+            raise shadow_error
+
+    monkeypatch.setattr(jobs, "_decide_phase", _decide)
+    monkeypatch.setattr(jobs, "_shadow_phase", _shadow)
+    return seen
+
+
+def _run_seal(tmp_path: Path) -> jobs.SealRun:
+    return jobs._run_seal_phases(tmp_path, today=DAY, data_session=DAY, now=_morning_now, base_metrics={})
+
+
+def test_seal_run_resolves_context_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.research.cli as research_cli
+
+    resolved = SimpleNamespace(stub="shared")
+    calls: list[SimpleNamespace] = []
+
+    def _counting(args: SimpleNamespace, tail: int) -> SimpleNamespace:
+        calls.append(SimpleNamespace(args=args, tail=tail))
+        return resolved
+
+    monkeypatch.setattr(research_cli, "_decide_context", _counting)
+    seen = _resolve_once_stubs(monkeypatch)
+    result = _run_seal(tmp_path)
+
+    assert result.outcome == "SEALED"
+    assert len(calls) == 1
+    assert calls[0].tail == jobs._SEAL_TAIL_SESSIONS == 800
+    assert calls[0].args.scope_config is None
+    assert calls[0].args.data_root == tmp_path
+    assert len(seen) == 2
+    assert seen[0] is resolved
+    assert seen[1] is resolved
+
+
+def test_resolve_failure_is_no_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.research.cli as research_cli
+
+    def _raise(args: object, tail: int) -> None:
+        raise PITDataError("cube incomplete")
+
+    monkeypatch.setattr(research_cli, "_decide_context", _raise)
+    seen = _resolve_once_stubs(monkeypatch)
+    result = _run_seal(tmp_path)
+
+    assert result.outcome == "NO_DECISION"
+    assert result.reason == "PITDataError"
+    assert seen == []
+
+
+def test_shadow_failure_still_degraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.research.cli as research_cli
+
+    monkeypatch.setattr(research_cli, "_decide_context", lambda args, tail: SimpleNamespace(stub=True))
+    _resolve_once_stubs(monkeypatch, shadow_error=PITDataError("shadow changed"))
+    result = _run_seal(tmp_path)
+
+    assert result.outcome == "DEGRADED"
+    assert result.reason == "PITDataError"

@@ -1900,3 +1900,46 @@ def test_parity_refuses_invalid_tolerance(tolerance: float, monkeypatch: pytest.
     monkeypatch.setattr(cli, "_load_spec", lambda path: object())
     with pytest.raises(ValueError, match="tolerance"):
         cli._run_parity(SimpleNamespace(spec=Path("spec.toml"), tolerance=tolerance))
+
+
+class _ResolveStopError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("runner", ["decide", "shadow"])
+def test_decide_and_shadow_resolve_context_when_not_given(
+    runner: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.research import cli as cli_module
+
+    calls: list[int] = []
+
+    def _context(args: object, tail: int) -> None:
+        calls.append(tail)
+        raise _ResolveStopError
+
+    monkeypatch.setattr(cli_module, "_decide_context", _context)
+    args = SimpleNamespace(tail_sessions=800, scope_config=None, data_root=tmp_path)
+    with pytest.raises(_ResolveStopError):
+        (cli_module._run_decide if runner == "decide" else cli_module._run_shadow)(args)
+    assert calls == [800]
+
+
+@pytest.mark.parametrize("runner", ["decide", "shadow"])
+def test_decide_and_shadow_use_given_resolved_without_resolving(
+    runner: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.research import cli as cli_module
+
+    def _forbidden(args: object, tail: int) -> None:
+        raise AssertionError("a given resolved context must not be rebuilt")
+
+    def _spec_stop(path: object) -> None:
+        raise _ResolveStopError
+
+    monkeypatch.setattr(cli_module, "_decide_context", _forbidden)
+    monkeypatch.setattr(cli_module, "_load_spec", _spec_stop)
+    resolved = SimpleNamespace(pipeline=object(), context=SimpleNamespace(), cube=SimpleNamespace(sessions=[]))
+    args = SimpleNamespace(tail_sessions=800, spec=None, state=None, decisions_dir=None)
+    with pytest.raises(_ResolveStopError):
+        (cli_module._run_decide if runner == "decide" else cli_module._run_shadow)(args, resolved=resolved)

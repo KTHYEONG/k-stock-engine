@@ -399,7 +399,7 @@ def _prefix_cube(cube: Any, end_pos: int) -> Any:
     )
 
 
-def _run_decide(args: argparse.Namespace) -> Mapping[str, object]:
+def _run_decide(args: argparse.Namespace, *, resolved: Any | None = None) -> Mapping[str, object]:
     import hashlib
     import math
     import time
@@ -426,7 +426,8 @@ def _run_decide(args: argparse.Namespace) -> Mapping[str, object]:
     tail_sessions = int(getattr(args, "tail_sessions", 800))
     if tail_sessions < 700:
         raise ValueError(f"--tail-sessions must be >= 700, got {tail_sessions}")
-    resolved = _decide_context(args, tail_sessions)
+    if resolved is None:
+        resolved = _decide_context(args, tail_sessions)
     pipeline, ctx, cube = resolved.pipeline, resolved.context, resolved.cube
     spec = _load_spec(args.spec)
     state = load_state(Path(args.state))
@@ -585,7 +586,7 @@ def _run_decide(args: argparse.Namespace) -> Mapping[str, object]:
     }
 
 
-def _run_shadow(args: argparse.Namespace) -> Mapping[str, object]:
+def _run_shadow(args: argparse.Namespace, *, resolved: Any | None = None) -> Mapping[str, object]:
     from src.core.pit import PITDataError
     from src.research.operate import read_chain
     from src.research.shadow import append_shadow, run_shadow
@@ -593,7 +594,8 @@ def _run_shadow(args: argparse.Namespace) -> Mapping[str, object]:
     tail_sessions = int(getattr(args, "tail_sessions", 800))
     if tail_sessions < 700:
         raise ValueError(f"--tail-sessions must be >= 700, got {tail_sessions}")
-    resolved = _decide_context(args, tail_sessions)
+    if resolved is None:
+        resolved = _decide_context(args, tail_sessions)
     pipeline, ctx = resolved.pipeline, resolved.context
     spec = _load_spec(args.spec)
     chain = read_chain(Path(args.decisions_dir))

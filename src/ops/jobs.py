@@ -113,6 +113,7 @@ DBSEC_COLLECT_STEPS: Final[frozenset[str]] = frozenset(
 CLOSE_COLLECT_STEPS: Final[frozenset[str]] = frozenset({"ls_close_quote"})
 MORNING_RELAY_JOBS: Final[tuple[str, ...]] = ("kind_notice_search", "kind_notice_documents")
 POLL_INTERVAL_S: Final = 60.0
+_SEAL_TAIL_SESSIONS: Final = 800
 
 _DEADLINE_HOUR: Final = 8
 _DEADLINE_MINUTE: Final = 55
@@ -469,7 +470,7 @@ def _production_spec_refusal(root: Path, job: str, today: date, now: datetime) -
     return False
 
 
-def _decide_phase(data_root: Path) -> list[str]:
+def _decide_phase(data_root: Path, *, resolved: Any | None = None) -> list[str]:
     from src.research.cli import _run_decide
     from src.research.strategy_file import require_production_spec
 
@@ -478,15 +479,15 @@ def _decide_phase(data_root: Path) -> list[str]:
     args = argparse.Namespace(
         scope_config=None, data_root=Path(data_root), spec=paths.spec, state=paths.state,
         models_dir=_models_base(paths.spec, paths.state_root), decisions_dir=paths.decisions,
-        tail_sessions=800, capital=None,
+        tail_sessions=_SEAL_TAIL_SESSIONS, capital=None,
     )
-    result = dict(_run_decide(args))
+    result = dict(_run_decide(args, resolved=resolved))
     sealed = result.get("sealed", [])
     items = sealed if isinstance(sealed, list) else []
     return [str(item) for item in items]
 
 
-def _shadow_phase(data_root: Path) -> None:
+def _shadow_phase(data_root: Path, *, resolved: Any | None = None) -> None:
     from src.research.cli import _run_shadow
     from src.research.operate import read_chain
     from src.research.strategy_file import require_production_spec
@@ -498,9 +499,9 @@ def _shadow_phase(data_root: Path) -> None:
         return
     args = argparse.Namespace(
         scope_config=None, data_root=Path(data_root), spec=paths.spec, decisions_dir=paths.decisions,
-        shadow_dir=paths.shadow, tail_sessions=800, capital=None,
+        shadow_dir=paths.shadow, tail_sessions=_SEAL_TAIL_SESSIONS, capital=None,
     )
-    _run_shadow(args)
+    _run_shadow(args, resolved=resolved)
 
 
 def _sealed_at_for(paths_decisions: Path, execution: date) -> datetime | None:
@@ -1129,7 +1130,10 @@ def _run_seal_phases(
         build_s = time.monotonic() - mark
         mark = time.monotonic()
         reset_peak_rss()
-        sealed = _decide_phase(root)
+        from src.research.cli import _decide_context
+
+        resolved = _decide_context(argparse.Namespace(scope_config=None, data_root=root), _SEAL_TAIL_SESSIONS)
+        sealed = _decide_phase(root, resolved=resolved)
         _note_phase_peak(phase_peaks, "decide")
         decide_s = time.monotonic() - mark
         sealed_at = _sealed_at_for(_research_paths(root).decisions, today)
@@ -1138,7 +1142,7 @@ def _run_seal_phases(
         phase = "shadow"
         mark = time.monotonic()
         reset_peak_rss()
-        _shadow_phase(root)
+        _shadow_phase(root, resolved=resolved)
         _note_phase_peak(phase_peaks, "shadow")
         shadow_s = time.monotonic() - mark
     except StaleInvestorFlowError as exc:
