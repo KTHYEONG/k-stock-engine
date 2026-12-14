@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from src.core.pit import PITDataError
-from src.data.parse_cache import ParseCache, source_fingerprint
+from src.data.parse_cache import ParseCache, callable_fingerprint, source_fingerprint
 
 
 def _cache(tmp_path: Path, *, namespace: str = "ns-v1", fingerprint: str = "fp-a") -> ParseCache:
@@ -332,3 +332,35 @@ def test_init_inner_failure_closes_and_degrades(tmp_path: Path, monkeypatch: pyt
         assert cache.get_many(["a"]) == {}
     finally:
         cache.close()
+
+
+def _function_from_text(tmp_path: Path, text: str, *, name: str = "generated_parse_fn"):
+    path = tmp_path / f"{name}.py"
+    path.write_text(text, encoding="utf-8")
+    namespace: dict[str, object] = {"__file__": str(path)}
+    exec(compile(text, str(path), "exec"), namespace)  # noqa: S102
+    return namespace["probe"]
+
+
+def test_callable_fingerprint_is_stable(tmp_path: Path) -> None:
+    probe = _function_from_text(tmp_path, "def probe():\n    return 1\n")
+    assert callable_fingerprint("schema-v1", probe, (1, "a")) == callable_fingerprint("schema-v1", probe, (1, "a"))
+
+
+def test_callable_fingerprint_changes_with_function_body(tmp_path: Path) -> None:
+    original = _function_from_text(tmp_path, "def probe():\n    return 1\n")
+    edited = _function_from_text(tmp_path, "def probe():\n    return 2\n", name="edited_parse_fn")
+    assert callable_fingerprint("schema-v1", original) != callable_fingerprint("schema-v1", edited)
+
+
+def test_callable_fingerprint_rejects_empty_schema(tmp_path: Path) -> None:
+    probe = _function_from_text(tmp_path, "def probe():\n    return 1\n")
+    with pytest.raises(PITDataError):
+        callable_fingerprint("", probe)
+
+
+def test_callable_fingerprint_rejects_source_without_file() -> None:
+    namespace: dict[str, object] = {}
+    exec("def probe():\n    return 1\n", namespace)  # noqa: S102
+    with pytest.raises(PITDataError):
+        callable_fingerprint("schema-v1", namespace["probe"])

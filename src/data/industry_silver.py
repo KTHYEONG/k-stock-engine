@@ -308,7 +308,13 @@ def materialize_industry_classification_silver(
         kind="industry",
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs={"bronze_classification": dataset_digest(considered)},
+        inputs={
+            "bronze_classification": (
+                dataset_digest(considered)
+                if symbols is not None
+                else dataset_digest(sorted(entry.content_hash for entry in blobs))
+            ),
+        },
         params={
             "symbols": ",".join(sorted(symbols)) if symbols is not None else None,
         },

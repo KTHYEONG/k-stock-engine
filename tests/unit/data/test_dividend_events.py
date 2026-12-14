@@ -1359,7 +1359,6 @@ def test_dividend_publication_bytes_match_partial_and_warm_cache(tmp_path: Path,
 
 
 @pytest.mark.parametrize("dependency", [
-    "src.data.dividend_events",
     "src.integrations.dart.dividend_decision",
     "src.integrations.dart.html_tables",
 ])

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import polars as pl
 
@@ -26,7 +26,7 @@ from src.data.datasets import (
     read_dataset,
 )
 from src.data.evidence_sources import DIVIDEND_DECISION_SOURCE
-from src.data.parse_cache import ParseCache, source_fingerprint
+from src.data.parse_cache import ParseCache, callable_fingerprint, source_fingerprint
 from src.data.payload_store import read_payload
 from src.data.receipt_catalog import BlobEntry, ReceiptCatalog
 from src.data.session_index import SessionIndex
@@ -121,18 +121,29 @@ def _envelope_digest(envelope: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+_PARSE_SCHEMA: Final = "dart-dividend-decision-v1"
 _PARSE_FINGERPRINT: str | None = None
 
 
 def parse_fingerprint() -> str:
-    """Fingerprint of dividend parsing sources for parse-cache invalidation."""
+    """Fingerprint of dividend parsing for parse-cache invalidation."""
     global _PARSE_FINGERPRINT
     if _PARSE_FINGERPRINT is None:
-        import src.data.dividend_events as _events
         import src.integrations.dart.dividend_decision as _decision_module
         import src.integrations.dart.html_tables as _tables_module
 
-        _PARSE_FINGERPRINT = source_fingerprint(_events, _decision_module, _tables_module)
+        closure = callable_fingerprint(
+            _PARSE_SCHEMA,
+            _parse_decision_blob,
+            _read_decision_envelope,
+            _decision_from_envelope,
+            _envelope_digest,
+            _encode_decision,
+            _decode_decision,
+            _decode_cached_blob,
+        )
+        parse_only = source_fingerprint(_decision_module, _tables_module)
+        _PARSE_FINGERPRINT = hashlib.sha256(f"{closure}\n{parse_only}".encode()).hexdigest()
     return _PARSE_FINGERPRINT
 
 

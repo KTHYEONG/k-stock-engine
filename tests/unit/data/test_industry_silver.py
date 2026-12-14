@@ -11,6 +11,7 @@ import polars as pl
 import pytest
 
 from src.core.pit import EvidenceKind
+from src.data.datasets import load_manifest
 from src.data.receipt_catalog import BlobEntry, ReceiptCatalog
 
 T1 = datetime(2024, 1, 3, 9, 0, tzinfo=UTC)
@@ -194,3 +195,16 @@ def test_empty_quote_snapshot_contributes_no_observation(tmp_path: Path) -> None
     assert frame["ticker"].to_list() == ["0001A0", "005930"]
     assert frame["industry_basis"].to_list()[0] != frame["industry_basis"].to_list()[1]
     assert frame["industry_name"].to_list() == ["전기·전자", "전기·전자"]
+
+
+def test_industry_preview_matches_published(tmp_path: Path) -> None:
+    """Build identity covers the empty-records inquire-price page, so preview and publish agree."""
+    bronze, silver = tmp_path / "bronze", tmp_path / "silver"
+    catalog = ReceiptCatalog(bronze / "catalog")
+    _seed(catalog, bronze, _quote("005930", T1))
+    empty = _quote("0001A0", T2)
+    empty["records"] = []
+    _seed(catalog, bronze, empty)
+    result = _materialize(bronze, catalog, silver)
+    manifest = load_manifest(result.dataset_path)
+    assert manifest.inputs["bronze_classification"] == catalog.blob_digest(source="kis_industry")

@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import sys
 import tempfile
 import tomllib
 import zlib
@@ -21,7 +20,7 @@ from dataclasses import dataclass
 from datetime import date, time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 __all__ = [
     "InvestorFlowBuildConfig",
@@ -48,7 +47,7 @@ from src.data.datasets import (
     resolve_bronze_digest,
     universe_sessions,
 )
-from src.data.parse_cache import ParseCache, source_fingerprint
+from src.data.parse_cache import ParseCache, callable_fingerprint
 from src.data.payload_store import read_payload
 from src.data.receipt_catalog import BlobEntry, ReceiptCatalog
 
@@ -281,14 +280,26 @@ def _parse_blob(entry: BlobEntry, sessions: frozenset[date]) -> tuple[str, str, 
 
 _PageContent = tuple[list[tuple[date, tuple[int, ...], int, int, int]], int, list[date]]
 
+_PARSE_SCHEMA: Final = "ls-investor-flow-page-v1"
 _PARSE_FINGERPRINT: str | None = None
 
 
 def parse_fingerprint() -> str:
-    """Fingerprint of this module's source for parse-cache invalidation."""
+    """Fingerprint of the parse closure for parse-cache invalidation."""
     global _PARSE_FINGERPRINT
     if _PARSE_FINGERPRINT is None:
-        _PARSE_FINGERPRINT = source_fingerprint(sys.modules[__name__])
+        _PARSE_FINGERPRINT = callable_fingerprint(
+            _PARSE_SCHEMA,
+            _parse_blob,
+            _parse_share_int,
+            _parse_row_date,
+            _parse_query_bound,
+            _check_identities,
+            _encode_page,
+            _decode_page,
+            _is_plain_int,
+            _GROUP_CODES,
+        )
     return _PARSE_FINGERPRINT
 
 

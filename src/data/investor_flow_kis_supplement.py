@@ -5,12 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import sys
 from dataclasses import dataclass
 from datetime import date, time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import polars as pl
 
@@ -26,7 +25,7 @@ from src.data.datasets import (
 )
 from src.data.flow_targets import FlowTargets
 from src.data.investor_flow_gap import compute_missing_investor_flow_cells
-from src.data.parse_cache import ParseCache, source_fingerprint
+from src.data.parse_cache import ParseCache, callable_fingerprint
 from src.data.payload_store import read_payload
 from src.data.receipt_catalog import BlobEntry, ReceiptCatalog
 
@@ -150,14 +149,23 @@ def _parse_kis_blob(
 _PageRows = list[tuple[date, tuple[int, int, int, int]]]
 _PageOutOfCalendar = list[date]
 
+_PARSE_SCHEMA: Final = "kis-investor-flow-page-v1"
 _PARSE_FINGERPRINT: str | None = None
 
 
 def parse_fingerprint() -> str:
-    """Fingerprint of this module's source for parse-cache invalidation."""
+    """Fingerprint of the parse closure for parse-cache invalidation."""
     global _PARSE_FINGERPRINT
     if _PARSE_FINGERPRINT is None:
-        _PARSE_FINGERPRINT = source_fingerprint(sys.modules[__name__])
+        _PARSE_FINGERPRINT = callable_fingerprint(
+            _PARSE_SCHEMA,
+            _parse_kis_blob_full,
+            _parse_qty,
+            _parse_session,
+            _encode_page,
+            _decode_page,
+            _is_plain_int,
+        )
     return _PARSE_FINGERPRINT
 
 

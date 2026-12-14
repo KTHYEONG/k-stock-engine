@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import sqlite3
@@ -171,4 +172,23 @@ def source_fingerprint(*modules: ModuleType) -> str:
             digest.update(Path(str(filename)).read_bytes())
         except OSError as exc:
             raise PITDataError("parse cache source module has no readable file") from exc
+    return digest.hexdigest()
+
+
+def callable_fingerprint(schema: str, *objects: object) -> str:
+    """Hex sha256 over a schema tag and the source of the given functions/classes, or the repr of other values."""
+    if not schema:
+        raise PITDataError("parse cache schema must be non-empty")
+    digest = hashlib.sha256()
+    digest.update(schema.encode("utf-8"))
+    for obj in objects:
+        if inspect.isfunction(obj) or inspect.isclass(obj):
+            try:
+                text = inspect.getsource(obj)
+            except (OSError, TypeError) as exc:
+                raise PITDataError("parse cache function source is unavailable") from exc
+        else:
+            text = repr(obj)
+        digest.update(b"\x00")
+        digest.update(text.encode("utf-8"))
     return digest.hexdigest()
