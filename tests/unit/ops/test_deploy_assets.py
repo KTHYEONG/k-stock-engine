@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import hashlib
 import json
 import os
@@ -1140,3 +1141,66 @@ def test_probe_r1_warns_on_slow_morning() -> None:
     assert budget_breach(0.85 * 1800, "2026-12-14T08:45:00+09:00", day, AlertPolicy()) == (True, 15.0)
     assert budget_breach(600, "2026-12-14T08:55:00+09:00", day, AlertPolicy()) == (True, 5.0)
     assert budget_breach(900, "2026-12-14T08:45:00+09:00", day, AlertPolicy()) == (False, 15.0)
+
+
+def _b3_fresh():
+    from typing import Any
+
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"), filename=str(PROBE))
+    fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "b3_fresh")
+    namespace: dict[str, object] = {"dt": dt, "Any": Any}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(PROBE), "exec"), namespace)  # noqa: S102
+    return namespace["b3_fresh"]
+
+
+_B3_WANT = dt.datetime(2026, 12, 14, 2, 30, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+_B3_OK_STATUS = {"rc": 0, "finished_at": "2026-12-13T17:47:00Z", "last_ok_at": "2026-12-13T17:47:00Z"}
+_B3_FIN = dt.datetime(2026, 12, 13, 17, 47, tzinfo=dt.UTC)
+
+
+def test_b3_manifest_fresh() -> None:
+    b3_fresh = _b3_fresh()
+    updated = _B3_WANT + dt.timedelta(minutes=5)
+    assert b3_fresh(updated, _B3_WANT, _B3_FIN, _B3_OK_STATUS, {"scanned": 15, "stored": 3}) == "manifest"
+
+
+def test_b3_unchanged_source_scanned_after_want() -> None:
+    b3_fresh = _b3_fresh()
+    stale = dt.datetime(2026, 12, 10, 2, 47, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+    entry = {"scanned": 15, "stored": 0}
+    assert b3_fresh(stale, _B3_WANT, _B3_FIN, _B3_OK_STATUS, entry) == "scan"
+
+
+def test_b3_scan_before_want_fails() -> None:
+    b3_fresh = _b3_fresh()
+    stale = dt.datetime(2026, 12, 10, 2, 47, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+    early_fin = dt.datetime(2026, 12, 13, 16, 0, tzinfo=dt.UTC)
+    status = {**_B3_OK_STATUS, "finished_at": "2026-12-13T16:00:00Z", "last_ok_at": "2026-12-13T16:00:00Z"}
+    assert b3_fresh(stale, _B3_WANT, early_fin, status, {"scanned": 15, "stored": 0}) is None
+
+
+def test_b3_scan_with_error_fails() -> None:
+    b3_fresh = _b3_fresh()
+    stale = dt.datetime(2026, 12, 10, 2, 47, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+    entry = {"scanned": 15, "stored": 0, "error": "quota"}
+    assert b3_fresh(stale, _B3_WANT, _B3_FIN, _B3_OK_STATUS, entry) is None
+
+
+def test_b3_rc_nonzero_fails() -> None:
+    b3_fresh = _b3_fresh()
+    stale = dt.datetime(2026, 12, 10, 2, 47, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+    status = {**_B3_OK_STATUS, "rc": 1}
+    assert b3_fresh(stale, _B3_WANT, _B3_FIN, status, {"scanned": 15, "stored": 0}) is None
+
+
+def test_b3_missing_source_fails() -> None:
+    b3_fresh = _b3_fresh()
+    stale = dt.datetime(2026, 12, 10, 2, 47, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+    assert b3_fresh(stale, _B3_WANT, _B3_FIN, _B3_OK_STATUS, None) is None
+    assert b3_fresh(stale, _B3_WANT, _B3_FIN, _B3_OK_STATUS, {"scanned": 0, "stored": 0}) is None
+
+
+def test_b3_want_none_fails() -> None:
+    b3_fresh = _b3_fresh()
+    fresh = dt.datetime(2026, 12, 14, 3, 0, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+    assert b3_fresh(fresh, None, _B3_FIN, _B3_OK_STATUS, {"scanned": 15, "stored": 0}) is None

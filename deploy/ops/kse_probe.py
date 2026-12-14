@@ -52,6 +52,33 @@ def a1_verdict(fresh: bool, issues: list[str], known: set[str], criticals: int, 
     return "WARN"
 
 
+def b3_fresh(
+    updated: dt.datetime | None,
+    want: dt.datetime | None,
+    finished: dt.datetime | None,
+    status: dict[str, Any],
+    source_entry: dict[str, Any] | None,
+) -> str | None:
+    """Freshness of a silver/gold source: MANIFEST advanced, or a clean backup scan after `want` (no push needed)."""
+    if want is None:
+        return None
+    if updated is not None and updated >= want:
+        return "manifest"
+    scanned = (source_entry or {}).get("scanned")
+    if (
+        finished is not None
+        and finished >= want
+        and status.get("rc") == 0
+        and status.get("last_ok_at") == status.get("finished_at")
+        and source_entry is not None
+        and "error" not in source_entry
+        and isinstance(scanned, int)
+        and scanned > 0
+    ):
+        return "scan"
+    return None
+
+
 def budget_breach(elapsed: Any, sealed_at: Any, day: dt.date, policy: AlertPolicy) -> tuple[bool, float | None]:
     """Morning used most of its budget, or sealed inside the last minutes before 09:00; also the seal margin in minutes."""
     margin_min = None
@@ -362,10 +389,9 @@ if WIN in ("OPEN", "MORNING", "WEEKLY"):
             out("B2" if src not in ("silver", "gold") else "B3", "UNKNOWN", src=src, reason="manifest_unreadable")
             continue
         if src in ("silver", "gold"):
-            fresh = (
-                want_bronze is not None and up >= want_bronze
-            )  # silver/gold change only after a collect day, like bronze
-            st = ("PASS" if fresh else "FAIL") if sg_pushed else "WARN"
+            # silver/gold change only after a collect day, like bronze; a no-change day stores nothing, so a scan counts
+            via = b3_fresh(up, want_bronze, fin, s, srcs.get(src))
+            st = ("PASS" if via else "FAIL") if sg_pushed else "WARN"
             out(
                 "B3",
                 st,
@@ -374,6 +400,7 @@ if WIN in ("OPEN", "MORNING", "WEEKLY"):
                 files=m.get("files"),
                 daily_push=sg_pushed,
                 known="-" if sg_pushed else "K2",
+                via=via or "-",
             )
             continue
         if src in ("bronze", "bronze_catalog"):
