@@ -534,16 +534,23 @@ def test_build_investor_flow_union_command_emits_dataset(tmp_path, capsys) -> No
         kis_flow,
         pl.DataFrame([_row("KIS", s2, "000002", (50, -30, -10, -10))]),
     )
+    daily = _publish_cli_fixture(
+        runtime.workspace.silver_root,
+        "daily_market",
+        {"year=2024/part.parquet": pl.DataFrame({"session": [s1, s2]})},
+    )
     assert main([
         "build-investor-flow-union",
         "--scope-config", str(scope_config),
         "--data-root", str(tmp_path / "data"),
         "--ls-flow-dataset-id", ls_flow.name,
         "--kis-supplement-dataset-id", kis_flow.name,
+        "--daily-market-dataset-id", daily.name,
     ]) == 0
     emitted = json.loads(capsys.readouterr().out)
     assert emitted["dataset_id"].startswith("investor_flow_")
     assert emitted["rows"] == 2
+    assert emitted["future_ls_rows"] == 0
     assert emitted["ls_dataset_id"] == ls_flow.name
     assert emitted["kis_supplement_dataset_id"] == kis_flow.name
 

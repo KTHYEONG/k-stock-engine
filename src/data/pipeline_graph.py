@@ -313,7 +313,7 @@ def _build_cash_series(ctx: RefreshContext, inputs: Mapping[str, str]) -> Publis
 
 
 def _build_investor_flow_ls(ctx: RefreshContext, inputs: Mapping[str, str]) -> PublishedDataset:
-    """Build Silver LS investor-flow rows for the resolved universe."""
+    """Build Silver LS investor-flow rows over the year-bounded XKRX calendar."""
     from src.data.investor_flow_silver import (
         load_investor_flow_build_config,
         materialize_investor_flow_silver,
@@ -328,9 +328,8 @@ def _build_investor_flow_ls(ctx: RefreshContext, inputs: Mapping[str, str]) -> P
     ) as cache:
         result = materialize_investor_flow_silver(
             catalog=ctx.catalog,
-            universe_root=ctx.runtime.workspace.silver_root,
+            calendar=_flow_session_dates(ctx),
             silver_root=ctx.runtime.workspace.silver_root,
-            universe_dataset_id=inputs["ordinary_universe"],
             parse_cache=cache,
             ticker_buckets=load_investor_flow_build_config().ticker_buckets,
         )
@@ -426,13 +425,17 @@ def _build_investor_flow_kis_supplement(ctx: RefreshContext, inputs: Mapping[str
 
 def _build_investor_flow(ctx: RefreshContext, inputs: Mapping[str, str]) -> PublishedDataset:
     """Union certified LS flow and its KIS supplement into one dataset."""
+    from src.data.investor_flow_kis_supplement import load_daily_calendar
     from src.data.investor_flow_union import materialize_investor_flow_union
 
     runtime = ctx.runtime
+    realized = load_daily_calendar(runtime.workspace.silver_root / inputs["daily_market"])
     result = materialize_investor_flow_union(
         ls_flow_silver_path=runtime.workspace.silver_root / inputs["investor_flow_ls"],
         kis_supplement_silver_path=runtime.workspace.silver_root / inputs["investor_flow_kis_supplement"],
         silver_root=runtime.workspace.silver_root,
+        daily_market_dataset_id=inputs["daily_market"],
+        last_realized_session=realized[-1],
     )
     return _published(result.dataset_path)
 
@@ -704,26 +707,30 @@ def _preview_cash_series(ctx: RefreshContext) -> DatasetIdentity:
     )
 
 
+def _flow_session_dates(ctx: RefreshContext) -> list[date]:
+    """Flow session calendar (XKRX minus exchange closures); not derived from the ordinary universe."""
+    from src.data.flow_calendar import flow_session_calendar
+
+    return list(flow_session_calendar(ctx.catalog, through=ctx.decision_time.astimezone(KRX_TZ).date()))
+
+
 def _preview_investor_flow_ls(ctx: RefreshContext) -> DatasetIdentity:
-    """Compute the would-be LS flow identity from the catalog blob digest."""
+    """Compute the would-be LS flow identity from the catalog blob digest and XKRX calendar."""
     from src.data.datasets import DatasetLayer as _Layer
     from src.data.investor_flow_silver import REVISION as INVESTOR_FLOW_SILVER_REVISION
-    from src.data.investor_flow_silver import InvestorFlowSilverPolicy
+    from src.data.investor_flow_silver import InvestorFlowSilverPolicy, flow_calendar_digest
 
-    universe_id = ctx.registry.require("ordinary_universe")
     bronze_flow = ctx.catalog.blob_digest(source="ls_investor_flow")
     policy = InvestorFlowSilverPolicy()
     return DatasetIdentity(
         kind="investor_flow_ls",
         layer=_Layer.SILVER,
         policy_version=INVESTOR_FLOW_SILVER_REVISION,
-        inputs={
-            "universe": dataset_reference(universe_id, kind="ordinary_universe"),
-            "bronze_flow": bronze_flow,
-        },
+        inputs={"bronze_flow": bronze_flow},
         params={
             "available_session_lag": policy.available_session_lag,
             "available_time": policy.available_time.isoformat(),
+            "calendar_digest": flow_calendar_digest(_flow_session_dates(ctx)),
         },
     )
 
@@ -835,6 +842,7 @@ def _preview_investor_flow(ctx: RefreshContext) -> DatasetIdentity:
 
     ls_id = ctx.registry.require("investor_flow_ls")
     kis_id = ctx.registry.require("investor_flow_kis_supplement")
+    daily_id = ctx.registry.require("daily_market")
     return DatasetIdentity(
         kind="investor_flow",
         layer=_Layer.SILVER,
@@ -842,6 +850,7 @@ def _preview_investor_flow(ctx: RefreshContext) -> DatasetIdentity:
         inputs={
             "ls": dataset_reference(ls_id, kind="investor_flow_ls"),
             "kis_supplement": dataset_reference(kis_id, kind="investor_flow_kis_supplement"),
+            "daily_market": dataset_reference(daily_id, kind="daily_market"),
         },
         params={},
     )
@@ -1154,7 +1163,7 @@ SCOPE_GRAPH: Final[tuple[BuildNode, ...]] = (
     BuildNode(kind="earnings_releases", inputs=(), bronze_sources=("disclosures",), build=_build_earnings_releases),
     BuildNode(
         kind="investor_flow_ls",
-        inputs=("ordinary_universe",),
+        inputs=(),
         bronze_sources=("investor_flow",),
         build=_build_investor_flow_ls,
     ),
@@ -1184,7 +1193,7 @@ SCOPE_GRAPH: Final[tuple[BuildNode, ...]] = (
     ),
     BuildNode(
         kind="investor_flow",
-        inputs=("investor_flow_ls", "investor_flow_kis_supplement"),
+        inputs=("investor_flow_ls", "investor_flow_kis_supplement", "daily_market"),
         bronze_sources=(),
         build=_build_investor_flow,
     ),

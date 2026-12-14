@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 
 from src.core.pit import PITDataError
+from src.core.krx_calendar import xkrx_session_calendar
+from src.core.time import KRX_TZ
 from src.data.dataset_registry import DatasetRegistry
 from src.data.pipeline_graph import (
     SCOPE_GRAPH,
@@ -27,7 +29,10 @@ from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptInde
 from tests.fixtures import scope_runtime as _scope_runtime
 from tests.fixtures import seed_receipts
 
-SESSIONS = tuple(date(2025, 12, 1) + timedelta(days=offset) for offset in range(25))
+SESSIONS = tuple(
+    session.astimezone(KRX_TZ).date()
+    for session in xkrx_session_calendar(date(2025, 12, 1), date(2026, 2, 28)).sessions
+)[:25]
 DECISION_TIME = datetime(2026, 9, 14, tzinfo=UTC)
 EXPECTED_KINDS = (
     "ordinary_universe",
@@ -1047,6 +1052,32 @@ def test_ls_preview_uses_catalog_digest(tmp_path: Path) -> None:
     ctx = _built_fixture(tmp_path)
     identity = pipeline_graph._preview_investor_flow_ls(ctx)
     assert identity.inputs["bronze_flow"] == ctx.catalog.blob_digest(source="ls_investor_flow")
+
+
+def test_flow_identity_independent_of_universe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.data.pipeline_graph as pipeline_graph
+
+    ctx = _built_fixture(tmp_path)
+    identity_before = pipeline_graph._preview_investor_flow_ls(ctx)
+    real_require = ctx.registry.require
+
+    def _changed_universe(kind: str) -> str:
+        return "ordinary_universe_changed" if kind == "ordinary_universe" else real_require(kind)
+
+    monkeypatch.setattr(ctx.registry, "require", _changed_universe)
+    assert pipeline_graph._preview_investor_flow_ls(ctx) == identity_before
+    assert "investor_flow_ls" not in {node.kind for node in plan_refresh(ctx)}
+
+
+def test_flow_identity_tracks_bronze(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _built_fixture(tmp_path)
+    real_digest = ctx.catalog.blob_digest
+
+    def _new_blob(*, source: str) -> str:
+        return "sha256-new-ls-blob" if source == "ls_investor_flow" else real_digest(source=source)
+
+    monkeypatch.setattr(ctx.catalog, "blob_digest", _new_blob)
+    assert "investor_flow_ls" in {node.kind for node in plan_refresh(ctx)}
 
 
 def test_ls_parse_cache_prunes_only_after_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

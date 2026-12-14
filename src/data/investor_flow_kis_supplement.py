@@ -228,7 +228,8 @@ def _decode_page(
     return (symbol, rows, out_of_calendar)
 
 
-def _load_daily_calendar(daily_market_path: Path) -> tuple[date, ...]:
+def load_daily_calendar(daily_market_path: Path) -> tuple[date, ...]:
+    """Realized sessions of a daily-market Silver dataset, ascending."""
     sessions: set[date] = set()
     for path in dataset_partition_paths(Path(daily_market_path)):
         try:
@@ -239,6 +240,17 @@ def _load_daily_calendar(daily_market_path: Path) -> tuple[date, ...]:
     if not sessions:
         raise PITDataError(f"daily market has no session partitions: {daily_market_path}")
     return tuple(sorted(sessions))
+
+
+def _assert_realized_matches_flow_calendar(realized: tuple[date, ...], catalog: ReceiptCatalog) -> None:
+    """Fail closed when realized sessions differ from the flow calendar inside their span."""
+    from src.data.flow_calendar import flow_session_calendar
+
+    first, last = realized[0], realized[-1]
+    expected = tuple(day for day in flow_session_calendar(catalog, through=last) if first <= day <= last)
+    if expected != realized:
+        differing = min(set(expected) ^ set(realized))
+        raise PITDataError(f"daily market sessions differ from flow calendar at {differing.isoformat()}")
 
 
 def materialize_investor_flow_kis_supplement(
@@ -266,7 +278,8 @@ def materialize_investor_flow_kis_supplement(
     )
     target = {(session, symbol.ticker) for symbol in gap.symbols for session in symbol.sessions}
     daily_market_path = Path(silver_root) / targets.daily_market_dataset_id
-    calendar = _load_daily_calendar(daily_market_path)
+    calendar = load_daily_calendar(daily_market_path)
+    _assert_realized_matches_flow_calendar(calendar, catalog)
     session_set = frozenset(calendar)
     blobs = list(catalog.blobs(source="kis_investor_flow", usable=True))
     options: dict[tuple[date, str], dict[tuple[int, int, int, int], str]] = {}

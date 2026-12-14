@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, time
 from decimal import Decimal, InvalidOperation
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -27,6 +28,7 @@ __all__ = [
     "InvestorFlowSilverPolicy",
     "InvestorFlowSilverResult",
     "flow_availability_frame",
+    "flow_calendar_digest",
     "flow_tail_sessions",
     "load_investor_flow_build_config",
     "materialize_investor_flow_silver",
@@ -42,16 +44,14 @@ from src.data.datasets import (
     DatasetIdentity,
     DatasetLayer,
     PartitionSpool,
-    dataset_reference,
     publish_dataset,
     resolve_bronze_digest,
-    universe_sessions,
 )
 from src.data.parse_cache import ParseCache, callable_fingerprint
 from src.data.payload_store import read_payload
 from src.data.receipt_catalog import BlobEntry, ReceiptCatalog
 
-REVISION = "ls-t1702-net-shares-v2"
+REVISION = "ls-t1702-net-shares-v3"
 
 _LOG = logging.getLogger(__name__)
 
@@ -323,6 +323,11 @@ def _check_availability_lag(lag: Any) -> int:
     return lag
 
 
+def flow_calendar_digest(calendar: Sequence[date]) -> str:
+    """Digest of the session calendar that bounds LS flow rows (identity parameter)."""
+    return hashlib.sha256("\n".join(day.isoformat() for day in sorted(calendar)).encode("utf-8")).hexdigest()
+
+
 def flow_availability_frame(calendar: Sequence[date], *, lag: int) -> pl.DataFrame:
     """Map each calendar session to the session ``lag`` positions later."""
     checked = _check_availability_lag(lag)
@@ -411,11 +416,10 @@ def _decode_page(value: Any, sessions: frozenset[date], *, page_label: str) -> t
 def materialize_investor_flow_silver(
     *,
     catalog: ReceiptCatalog,
-    universe_root: Path,
+    calendar: Sequence[date],
     silver_root: Path,
     policy: InvestorFlowSilverPolicy = InvestorFlowSilverPolicy(),  # noqa: B008
     workers: int = 4,
-    universe_dataset_id: str | None = None,
     bronze_flow_digest: str | None = None,
     parse_cache: ParseCache | None = None,
     ticker_buckets: int = 1,
@@ -434,15 +438,9 @@ def materialize_investor_flow_silver(
         raise PITDataError("investor-flow availability lag must be a positive integer")
     if not isinstance(policy.available_time, time):
         raise PITDataError("investor-flow available_time must be a time")
-    root = Path(universe_root)
-    if universe_dataset_id is None:
-        candidates = sorted(
-            path for path in root.glob("ordinary_universe_*") if path.is_dir() and not path.is_symlink()
-        )
-        if len(candidates) != 1:
-            raise PITDataError("ordinary universe requires exactly one published dataset")
-        universe_dataset_id = candidates[0].name
-    universe_dataset_id, calendar = universe_sessions(root, universe_dataset_id)
+    calendar = tuple(calendar)
+    if not calendar or any(earlier >= later for earlier, later in pairwise(calendar)):
+        raise PITDataError("investor-flow calendar must be non-empty and strictly increasing")
     session_set = frozenset(calendar)
     blobs = list(catalog.blobs(source="ls_investor_flow", usable=True))
     if not blobs:
@@ -662,10 +660,11 @@ def materialize_investor_flow_silver(
                 kind="investor_flow_ls",
                 layer=DatasetLayer.SILVER,
                 policy_version=REVISION,
-                inputs={"universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"), "bronze_flow": flow_digest},
+                inputs={"bronze_flow": flow_digest},
                 params={
                     "available_session_lag": policy.available_session_lag,
                     "available_time": policy.available_time.isoformat(),
+                    "calendar_digest": flow_calendar_digest(calendar),
                 },
             )
             published = publish_dataset(
@@ -673,7 +672,7 @@ def materialize_investor_flow_silver(
                 identity=identity,
                 partitions=dict(spool.partitions),
                 details={
-                    "universe_dataset_id": universe_dataset_id,
+                    "calendar_digest": flow_calendar_digest(calendar),
                     "partitions": partition_details,
                     "raw_pages": len(raw_hashes),
                     "conflict_cells": conflict_cells,

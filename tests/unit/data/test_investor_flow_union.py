@@ -11,6 +11,7 @@ import pytest
 
 S1 = date(2024, 1, 2)
 S2 = date(2024, 1, 3)
+LAST_REALIZED = date(2024, 12, 31)
 
 EXPECTED_COLUMNS = (
     "session",
@@ -92,11 +93,35 @@ def _materialize(ls_path: Path, kis_path: Path, silver: Path):
         ls_flow_silver_path=ls_path,
         kis_supplement_silver_path=kis_path,
         silver_root=silver,
+        daily_market_dataset_id="daily_market_test",
+        last_realized_session=LAST_REALIZED,
     )
 
 
 def _output_frame(dataset_path: Path) -> pl.DataFrame:
     return pl.scan_parquet(sorted(dataset_path.glob("year=*/part.parquet"))).collect()
+
+
+def test_union_ignores_future_ls_rows(tmp_path: Path) -> None:
+    """LS rows whose availability session is after the last realized session never reach the union."""
+    from src.data.investor_flow_union import materialize_investor_flow_union
+
+    ls_rows = [_ls_row(S1, "000001", (100, -60, -30, -10)), _ls_row(S2, "000001", (70, -40, -20, -10))]
+    kis_rows = [_common_row("KIS", S1, "000002", (50, -30, -10, -10))]
+    ls_path, kis_path, silver = _write_inputs(tmp_path / "with-future", ls_rows, kis_rows)
+    with_future = materialize_investor_flow_union(
+        ls_flow_silver_path=ls_path, kis_supplement_silver_path=kis_path, silver_root=silver,
+        daily_market_dataset_id="daily_market_test", last_realized_session=S1,
+    )
+    ls_only, kis_only, silver_only = _write_inputs(tmp_path / "without", ls_rows[:1], kis_rows)
+    without_future = materialize_investor_flow_union(
+        ls_flow_silver_path=ls_only, kis_supplement_silver_path=kis_only, silver_root=silver_only,
+        daily_market_dataset_id="daily_market_test", last_realized_session=S1,
+    )
+
+    assert with_future.future_ls_rows == 1
+    assert without_future.future_ls_rows == 0
+    assert _output_frame(with_future.dataset_path).equals(_output_frame(without_future.dataset_path))
 
 
 def test_materialize_unions_disjoint_datasets(tmp_path: Path) -> None:
@@ -298,6 +323,8 @@ def test_union_read_input_boundaries_and_empty_sides(tmp_path: Path, monkeypatch
         ls_flow_silver_path=empty_ls.path,
         kis_supplement_silver_path=kis_path,
         silver_root=silver,
+        daily_market_dataset_id="daily_market_test",
+        last_realized_session=LAST_REALIZED,
     )
     assert only_kis.rows == 1
 
@@ -310,6 +337,8 @@ def test_union_read_input_boundaries_and_empty_sides(tmp_path: Path, monkeypatch
         ls_flow_silver_path=ls_path,
         kis_supplement_silver_path=empty_kis.path,
         silver_root=silver,
+        daily_market_dataset_id="daily_market_test",
+        last_realized_session=LAST_REALIZED,
     )
     assert only_ls.rows == 1
 
@@ -560,3 +589,18 @@ def test_invalid_input_fails_before_publication(tmp_path: Path, case: str) -> No
     with pytest.raises(PITDataError, match="partitions"):
         _materialize(ls_path, kis_path, silver)
     assert set(silver.iterdir()) == before
+
+
+def test_future_only_year_publishes_no_partition(tmp_path: Path) -> None:
+    """A year whose LS rows are all after the last realized session publishes no partition."""
+    from src.data.investor_flow_union import materialize_investor_flow_union
+
+    ls_rows = [_ls_row(S1, "000001", (100, -60, -30, -10)), _ls_row(date(2025, 1, 2), "000001", (70, -40, -20, -10))]
+    ls_path, kis_path, silver = _write_inputs(tmp_path, ls_rows, [_common_row("KIS", S1, "000002", (50, -30, -10, -10))])
+    result = materialize_investor_flow_union(
+        ls_flow_silver_path=ls_path, kis_supplement_silver_path=kis_path, silver_root=silver,
+        daily_market_dataset_id="daily_market_test", last_realized_session=S1,
+    )
+    assert result.future_ls_rows == 1
+    assert result.rows == 2
+    assert sorted(path.name for path in result.dataset_path.glob("year=*")) == ["year=2024"]

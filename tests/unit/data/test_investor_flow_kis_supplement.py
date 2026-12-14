@@ -314,11 +314,11 @@ def test_fail_closed_on_malformed_blobs(tmp_path: Path) -> None:
 
 
 def test_rejects_empty_daily_calendar(tmp_path: Path) -> None:
-    from src.data.investor_flow_kis_supplement import _load_daily_calendar
+    from src.data.investor_flow_kis_supplement import load_daily_calendar
 
     empty = _write_dataset(tmp_path / "gold" / "empty", pl.DataFrame({"value": [1]}), kind="market_panel")
     with pytest.raises(PITDataError, match="no session"):
-        _load_daily_calendar(empty)
+        load_daily_calendar(empty)
 
 
 def test_packed_bronze_builds_identical_supplement(tmp_path: Path) -> None:
@@ -495,6 +495,17 @@ def test_kis_parse_cache_corrupt_entry_falls_back_to_cold(tmp_path: Path) -> Non
     assert rebuilt.dataset_id == cold.dataset_id  # type: ignore[attr-defined]
 
 
+def test_calendar_guard_fails_closed(tmp_path: Path) -> None:
+    """Realized sessions that skip an XKRX session inside their span stop the build."""
+    realized = [(S1, "000001"), (S2, "000001"), (S4, "000001")]
+    uni_id, daily_id = _write_universe_daily(tmp_path, realized)
+    ls_path = _write_ls(tmp_path, [])
+    catalog = ReceiptCatalog(tmp_path / "bronze" / "catalog")
+    targets = _targets(uni_id, daily_id, realized)
+    with pytest.raises(PITDataError, match="2024-01-04"):
+        _materialize(tmp_path, catalog, targets, ls_path)
+
+
 def test_calendar_growth_reparses_cached_page(tmp_path: Path, monkeypatch) -> None:
     from src.data import investor_flow_kis_supplement as module
     from src.data.datasets import load_manifest
@@ -509,11 +520,12 @@ def test_calendar_growth_reparses_cached_page(tmp_path: Path, monkeypatch) -> No
         _kis_row(S3, "200", "-120", "-60", "-20"),
     ])
     targets = _targets(uni_id, daily_id, cells)
+    monkeypatch.setattr(module, "_assert_realized_matches_flow_calendar", lambda *_args: None)
     with ParseCache(tmp_path / "cache.sqlite", namespace="kis", fingerprint=module.parse_fingerprint()) as cache:
-        monkeypatch.setattr(module, "_load_daily_calendar", lambda _: (S1, S2, S4))
+        monkeypatch.setattr(module, "load_daily_calendar", lambda _: (S1, S2, S4))
         _materialize_with_cache(tmp_path, catalog, targets, ls_path, cache)
         assert cache.get_many([digest])[digest]["oc"] == [S3.toordinal()]
-        monkeypatch.setattr(module, "_load_daily_calendar", lambda _: (S1, S2, S3, S4))
+        monkeypatch.setattr(module, "load_daily_calendar", lambda _: (S1, S2, S3, S4))
         grown = _materialize_with_cache(tmp_path / "grown", catalog, targets, ls_path, cache)
         assert cache.get_many([digest])[digest]["oc"] == []
         cold = _materialize(tmp_path / "cold", catalog, targets, ls_path)

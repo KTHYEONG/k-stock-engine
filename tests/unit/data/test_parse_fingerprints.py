@@ -17,7 +17,7 @@ _MODULES = (
 )
 _UNRELATED_FUNCTION = {
     "src.data.investor_flow_silver": "_ticker_bucket",
-    "src.data.investor_flow_kis_supplement": "_load_daily_calendar",
+    "src.data.investor_flow_kis_supplement": "load_daily_calendar",
     "src.data.dividend_events": "_load_corp_bridge",
 }
 

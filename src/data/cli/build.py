@@ -51,7 +51,6 @@ def _add_normalize(parser: argparse.ArgumentParser) -> None:
 
 def _add_flow_silver(parser: argparse.ArgumentParser) -> None:
     add_scoped_args(parser)
-    parser.add_argument("--universe-dataset-id", default=None)
     parser.add_argument("--workers", type=int, default=4)
 
 
@@ -99,6 +98,7 @@ def _add_flow_union(parser: argparse.ArgumentParser) -> None:
     add_scoped_args(parser)
     parser.add_argument("--ls-flow-dataset-id", default=None)
     parser.add_argument("--kis-supplement-dataset-id", default=None)
+    parser.add_argument("--daily-market-dataset-id", default=None)
 
 
 def _add_quality(parser: argparse.ArgumentParser) -> None:
@@ -166,16 +166,17 @@ def _run_normalize(args: argparse.Namespace) -> Mapping[str, object]:
 def _run_flow_silver(args: argparse.Namespace) -> Mapping[str, object]:
     from dataclasses import asdict
 
+    from src.core.time import KRX_TZ
     from src.data.cli.common import scoped_catalog
-    from src.data.dataset_registry import DatasetRegistry
+    from src.data.flow_calendar import flow_session_calendar
     from src.data.investor_flow_silver import load_investor_flow_build_config, materialize_investor_flow_silver
 
     runtime = scoped_runtime(args)
-    registry = DatasetRegistry(runtime.workspace.state_root)
-    universe_id = resolve_input_id(runtime, registry, "ordinary_universe", args.universe_dataset_id)
+    catalog = scoped_catalog(runtime)
     result = materialize_investor_flow_silver(
-        catalog=scoped_catalog(runtime), universe_root=runtime.workspace.silver_root,
-        silver_root=runtime.workspace.silver_root, workers=args.workers, universe_dataset_id=universe_id,
+        catalog=catalog,
+        calendar=flow_session_calendar(catalog, through=datetime.now(KRX_TZ).date()),
+        silver_root=runtime.workspace.silver_root, workers=args.workers,
         ticker_buckets=load_investor_flow_build_config().ticker_buckets,
     )
     register_dataset(runtime, "investor_flow_ls", result.dataset_id)
@@ -320,16 +321,20 @@ def _run_flow_union(args: argparse.Namespace) -> Mapping[str, object]:
     from dataclasses import asdict
 
     from src.data.dataset_registry import DatasetRegistry
+    from src.data.investor_flow_kis_supplement import load_daily_calendar
     from src.data.investor_flow_union import materialize_investor_flow_union
 
     runtime = scoped_runtime(args)
     registry = DatasetRegistry(runtime.workspace.state_root)
     ls_id = registered_id(registry, "investor_flow_ls", args.ls_flow_dataset_id)
     kis_id = registered_id(registry, "investor_flow_kis_supplement", args.kis_supplement_dataset_id)
+    daily_id = registered_id(registry, "daily_market", args.daily_market_dataset_id)
     result = materialize_investor_flow_union(
         ls_flow_silver_path=runtime.workspace.silver_root / ls_id,
         kis_supplement_silver_path=runtime.workspace.silver_root / kis_id,
         silver_root=runtime.workspace.silver_root,
+        daily_market_dataset_id=daily_id,
+        last_realized_session=load_daily_calendar(runtime.workspace.silver_root / daily_id)[-1],
     )
     register_dataset(runtime, "investor_flow", result.dataset_id)
     return asdict(result) | {"dataset_path": str(result.dataset_path)}
