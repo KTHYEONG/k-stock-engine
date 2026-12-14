@@ -36,12 +36,12 @@ from src.integrations.dart import accounts, document_statements
 from src.research import cube, registry
 
 _FROZEN: tuple[tuple[object, str, object], ...] = (
-    (investor_flow_union, "REVISION", "investor-flow-ls-kis-union-v1"),
+    (investor_flow_union, "REVISION", "investor-flow-ls-kis-union-v2"),
     (daily_market_silver, "REVISION", "krx-daily-market-v1"),
     (earnings_releases, "REVISION", "earnings-releases-v2"),
     (dividend_events, "REVISION", "dividend-events-v3"),
     (hedge_series_silver, "REVISION", "krx-hedge-series-v1"),
-    (investor_flow_silver, "REVISION", "ls-t1702-net-shares-v2"),
+    (investor_flow_silver, "REVISION", "ls-t1702-net-shares-v3"),
     (investor_flow_kis_supplement, "REVISION", "kis-investor-trade-net-shares-supplement-v2"),
     (industry_silver, "REVISION", "kis-industry-classification-v2"),
     (market_panel, "REVISION", "krx-market-panel-v4"),
@@ -141,6 +141,7 @@ def test_pipeline_preview_identities_match_pre_rename_goldens() -> None:
     ctx.registry.require.side_effect = {
         "investor_flow_ls": "investor_flow_ls_0123456789abcdef",
         "investor_flow_kis_supplement": "investor_flow_kis_supplement_fedcba9876543210",
+        "daily_market": "daily_market_0123456789abcdef",
     }.__getitem__
     ctx.catalog = Mock()
     ctx.catalog.blob_digest.return_value = dataset_digest(["a", "b"])
@@ -148,5 +149,5 @@ def test_pipeline_preview_identities_match_pre_rename_goldens() -> None:
     union = pipeline_graph._preview_investor_flow(ctx)
     industry = pipeline_graph._preview_industry(ctx)
 
-    assert dataset_id_for(union) == "investor_flow_4564d9ab653f3370"
+    assert dataset_id_for(union) == "investor_flow_ce6c134bb0dc3d3d"
     assert dataset_id_for(industry) == "industry_a30a33c05533fdc5"
