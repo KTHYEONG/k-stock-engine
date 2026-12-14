@@ -66,6 +66,7 @@ units = [
     "auction-open",
     "collect-eve",
     "collect-dbsec",
+    "collect-close",
     "daily-audit",
     "backup",
     "weekly-report",
@@ -281,6 +282,9 @@ if CD:
     )
     J["dbsec"] = jgrep(
         "kse-collect-dbsec.service", CD + " 20:30", nxt + " 03:00", r"phase=done|stage=dbsec_reconcile|status=DEGRADED"
+    )
+    J["close"] = jgrep(
+        "kse-collect-close.service", CD + " 15:40", CD + " 17:00", r"phase=done|status=DEGRADED|status=failed"
     )
 if P:
     J["morning"] = jgrep(

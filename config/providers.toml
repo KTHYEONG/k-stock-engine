@@ -73,6 +73,10 @@ daily_limit = 10000
 retryable_rsp_codes = ["IGW00201"]
 # Evening evidence snapshot (t8436 master, t8407 quotes): after the 18:00 after-hours close.
 quote_final_time_kst = "18:10"
+# Regular-session close/high/low snapshot (t8407, previous session's master): after the 15:30 closing auction
+# and kca's 15:33:30/15:37 LS calls, before the KRX aftermarket (16:00) changes price/high/low.
+close_snapshot_start_kst = "15:45"
+close_snapshot_end_kst = "15:59"
 # t8407 per-call ticker cap (vendor limit 50).
 quote_batch = 50
 

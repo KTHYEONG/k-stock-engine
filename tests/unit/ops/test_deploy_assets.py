@@ -35,6 +35,7 @@ UNIT_JOBS = {
     "kse-auction-open.service": "auction-open",
     "kse-backup.service": "backup",
     "kse-backup-gc.service": "backup-gc",
+    "kse-collect-close.service": "collect-close",
     "kse-collect-dbsec.service": "collect-dbsec",
     "kse-collect-eve.service": "collect-eve",
     "kse-daily-audit.service": "daily-audit",
@@ -179,7 +180,7 @@ def test_effective_command_equivalent_to_legacy() -> None:
         assert len(json.loads(FIXTURE.read_text(encoding="utf-8"))) == 8
         assert set(UNIT_JOBS) - set(json.loads(FIXTURE.read_text(encoding="utf-8"))) == {
         "kse-morning-late.service", "kse-alert-drain.service", "kse-preseal.service", "kse-backup-gc.service",
-        "kse-prebuild.service",
+        "kse-prebuild.service", "kse-collect-close.service",
     }
         for unit in UNIT_JOBS:
             if unit not in json.loads(FIXTURE.read_text(encoding="utf-8")):
@@ -288,7 +289,7 @@ def test_swap_equals_memory_for_every_job() -> None:
 
 def test_units_carry_no_docker_flags() -> None:
     units = sorted(SYSTEMD.glob("kse-*.service"))
-    assert len(units) == 13
+    assert len(units) == 14
     for path in units:
         text = path.read_text(encoding="utf-8")
         assert "docker run" not in text, path.name
@@ -434,7 +435,7 @@ def test_installer_atomically_installs_wrapper_and_discovers_timers(tmp_path: Pa
             "import json, os, pathlib, sys\n"
             "home = pathlib.Path(os.environ['HOME'])\n"
             "assert (home / '.local/lib/kse/kse-run').stat().st_mode & 0o111\n"
-            "assert len(list((home / '.config/systemd/user').glob('kse-*.service'))) == 13\n"
+            "assert len(list((home / '.config/systemd/user').glob('kse-*.service'))) == 14\n"
             "with open(os.environ['EVENT_LOG'], 'a') as log:\n"
             "    log.write(json.dumps([pathlib.Path(sys.argv[0]).name, *sys.argv[1:]]) + '\\n')\n",
             encoding="utf-8",
@@ -609,7 +610,7 @@ def test_alert_drain_runs_only_with_queued_mail() -> None:
 
 def test_units_are_safe_by_construction() -> None:
     services = _services()
-    assert len(services) == 12
+    assert len(services) == 13
     with tempfile.TemporaryDirectory() as home:
         prefixes = (home + "/k-stock-engine/data:", home + "/k-stock-engine/logs:",
                     home + "/.cache/kis:", home + "/.cache/dbsec:", home + "/.config/rclone:")
@@ -697,7 +698,7 @@ def _in_window(mark: tuple[int, int], window: tuple[tuple[int, int], tuple[int, 
 
 def test_timers_avoid_sibling_windows() -> None:
     timers = sorted(SYSTEMD.glob("kse-*.timer"))
-    assert len(timers) == 11
+    assert len(timers) == 12
     for path in timers:
         if path.name == "kse-alert-drain.timer":
             # Wildcard-hour drain is exempt: its ExecCondition starts no container while the outbox is empty.
@@ -1101,3 +1102,14 @@ def test_kse_probe_dbsec_steps_match_collect_steps() -> None:
     )
     assert isinstance(node.value, ast.Call)
     assert set(ast.literal_eval(node.value.args[0])) == set(DBSEC_COLLECT_STEPS)
+
+
+def test_collect_close_timer_runs_weekday_1545_without_catch_up() -> None:
+    timer = (SYSTEMD / "kse-collect-close.timer").read_text(encoding="utf-8")
+    service = (SYSTEMD / "kse-collect-close.service").read_text(encoding="utf-8")
+
+    assert "OnCalendar=Mon..Fri 15:45:00 Asia/Seoul" in timer
+    assert "Persistent=true" not in timer
+    assert "Unit=kse-collect-close.service" in timer
+    assert "OnFailure=kse-alert@%n.service" in service
+    assert _exec_start(service).endswith("kse-run collect-close")

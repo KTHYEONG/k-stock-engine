@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from src.ops.alerts import AlertSender
 
 __all__ = [
+    "CLOSE_COLLECT_STEPS",
     "DBSEC_COLLECT_STEPS",
     "DEFERRED_EXIT",
     "EVENING_COLLECT_STEPS",
@@ -54,6 +55,7 @@ __all__ = [
     "audit",
     "backup",
     "backup_gc",
+    "collect_close",
     "collect_dbsec",
     "collect_eve",
     "main",
@@ -108,6 +110,7 @@ DBSEC_COLLECT_STEPS: Final[frozenset[str]] = frozenset(
         "dbsec_series_chart",
     }
 )
+CLOSE_COLLECT_STEPS: Final[frozenset[str]] = frozenset({"ls_close_quote"})
 MORNING_RELAY_JOBS: Final[tuple[str, ...]] = ("kind_notice_search", "kind_notice_documents")
 POLL_INTERVAL_S: Final = 60.0
 
@@ -962,6 +965,58 @@ def _surface_config_errors(step: Callable[..., Any], sink: list[Exception]) -> C
             raise
 
     return run
+
+
+def collect_close(data_root: Path, *, today: date, now: datetime) -> int:
+    """Collect the regular-session close snapshot only; returns the process exit code."""
+    from src.data.pipeline_graph import _default_collection_steps, build_refresh_context, run_collection_jobs
+    from src.data.runtime import resolve_data_runtime
+
+    root = Path(data_root)
+    moment = _aware(now)
+    config_errors: list[Exception] = []
+    if not trading_day(today):
+        _record(root, "collect_close", "SKIPPED", today, moment, reason="non_trading_day")
+        return 0
+    try:
+        runtime = resolve_data_runtime(data_root=root)
+        ctx = build_refresh_context(runtime, decision_time=moment)
+        steps = tuple(
+            (name, _surface_config_errors(step, config_errors))
+            for name, step in _default_collection_steps()
+            if name in CLOSE_COLLECT_STEPS
+        )
+        report = run_collection_jobs(
+            ctx, dry_run=False, emit=lambda payload: _LOG.debug("refresh %s", dict(payload)), steps=steps,
+        )
+    except Exception as exc:
+        _log_job_failure("collect_close", exc)
+        _record(root, "collect_close", "DEGRADED", today, moment, reason=type(exc).__name__)
+        return 1
+    if config_errors:
+        _log_job_failure("collect_close", config_errors[0])
+        _record(root, "collect_close", "DEGRADED", today, moment, reason=f"config:{type(config_errors[0]).__name__}")
+        return 1
+    metrics = {
+        step.job: {
+            "status": step.status,
+            "done": step.done,
+            "pending_left": step.pending_left,
+            "requests_used": step.requests_used,
+        }
+        for step in report.steps
+    }
+    incomplete = [
+        f"{step.job}={step.status}" for step in report.steps if step.status != "complete" or step.pending_left > 0
+    ]
+    if incomplete:
+        _record(
+            root, "collect_close", "DEGRADED", today, moment,
+            reason=f"incomplete:{','.join(incomplete)}"[:300], metrics=metrics,
+        )
+        return 1
+    _record(root, "collect_close", "OK", today, moment, metrics=metrics)
+    return 0
 
 
 def collect_dbsec(data_root: Path, *, today: date, now: datetime) -> int:
@@ -1856,6 +1911,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("collect-eve")
     sub.add_parser("collect-dbsec")
+    sub.add_parser("collect-close")
     sub.add_parser("morning")
     sub.add_parser("morning-late")
     sub.add_parser("prebuild")
@@ -1884,6 +1940,8 @@ def main(argv: list[str] | None = None) -> int:
         return collect_eve(data_root, today=today, now=moment)
     if args.command == "collect-dbsec":
         return collect_dbsec(data_root, today=today, now=moment)
+    if args.command == "collect-close":
+        return collect_close(data_root, today=today, now=moment)
     if args.command == "preseal":
         from src.ops.preseal import preseal_check
 

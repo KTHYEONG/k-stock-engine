@@ -18,6 +18,7 @@ from src.data.daily_market_silver import _SCHEMA, PriceState, _classify
 from src.data.evidence_sources import (
     DBSEC_CLOSING_BAR_SOURCE,
     DBSEC_DAILY_CHART_SOURCE,
+    LS_CLOSE_QUOTE_SOURCE,
     LS_DAILY_QUOTE_SOURCE,
     LS_QUOTE_MASTER_SOURCE,
 )
@@ -80,12 +81,23 @@ def _populate(catalog: FakeCatalog, *, base: int = 1000, value_tickers: tuple[st
         {"shcode": ticker, "volume": 500, "value": 2 if ticker == "000001" else 3} for ticker in value_tickers
     ]
     catalog.put(LS_DAILY_QUOTE_SOURCE, ISO, daily_rows)
-    for ticker, close, volume in (("000001", "1050", "500"), ("000002", "1900", "700")):
+    catalog.put(
+        LS_CLOSE_QUOTE_SOURCE,
+        ISO,
+        [
+            {"shcode": "000001", "price": "1050", "high": "1100", "low": "990"},
+            {"shcode": "000002", "price": "1900", "high": "1950", "low": "1800"},
+        ],
+    )
+    for ticker, close, volume, opened, high, low in (
+        ("000001", "1050", "500", "1010", "1100", "990"),
+        ("000002", "1900", "700", "1910", "1950", "1800"),
+    ):
         key = f"{ISO}:{ticker}"
         catalog.put(
             DBSEC_DAILY_CHART_SOURCE,
             key,
-            [{"Date": "20261210", "Oprc": "1010", "Hprc": "1100", "Lprc": "990", "Prpr": "1050", "AcmlVol": volume}],
+            [{"Date": "20261210", "Oprc": opened, "Hprc": high, "Lprc": low, "Prpr": close, "AcmlVol": volume}],
         )
         catalog.put(
             DBSEC_CLOSING_BAR_SOURCE,
@@ -143,6 +155,87 @@ def test_missing_receipt_returns_none(payloads: FakeCatalog, tmp_path: Path) -> 
     silver = _silver_root(tmp_path, listed={"000001": 1000})
 
     assert _build(payloads, silver) is None
+
+
+def test_requires_close_snapshot_receipt(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    payloads.entries.pop(LS_CLOSE_QUOTE_SOURCE)
+
+    assert _build(payloads, _silver_root(tmp_path, listed={"000001": 1000})) is None
+
+
+def _set_close_row(payloads: FakeCatalog, shcode: str, **fields: str) -> None:
+    _mutate_row(payloads, LS_CLOSE_QUOTE_SOURCE, ISO, lambda row: row.update(fields) if row["shcode"] == shcode else None)
+
+
+def _set_closing_bar_empty(payloads: FakeCatalog, ticker: str) -> None:
+    payloads.put(DBSEC_CLOSING_BAR_SOURCE, f"{ISO}:{ticker}", [])
+
+
+def test_panel_close_from_snapshot_without_closing_bar(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    _set_close_row(payloads, "000001", price="1055", high="1100", low="990")
+    _set_closing_bar_empty(payloads, "000001")
+
+    frame = _build(payloads, _silver_root(tmp_path, listed={"000001": 1000, "000002": 300}))
+
+    assert frame is not None
+    row = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    assert (row["close"], row["high"], row["low"]) == (1055, 1100, 990)
+    assert row["price_state"] == PriceState.TRADABLE.value
+    assert row["invalid_reason"] is None
+
+
+def test_panel_close_conflict_with_closing_bar(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    _set_close_row(payloads, "000001", price="1055")
+
+    frame = _build(payloads, _silver_root(tmp_path, listed={"000001": 1000, "000002": 300}))
+
+    assert frame is not None
+    row = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    assert row["price_state"] == PriceState.INVALID.value
+    assert row["invalid_reason"] == "close_conflict"
+
+
+def test_panel_range_conflict_when_snapshot_exceeds_day_range(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    _set_close_row(payloads, "000001", high="1101")
+
+    frame = _build(payloads, _silver_root(tmp_path, listed={"000001": 1000, "000002": 300}))
+
+    assert frame is not None
+    row = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    assert row["invalid_reason"] == "range_conflict"
+
+
+def test_panel_zero_volume_matches_krx_convention(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    _set_closing_bar_empty(payloads, "000001")
+    _mutate_row(payloads, DBSEC_DAILY_CHART_SOURCE, f"{ISO}:000001", lambda row: row.update(AcmlVol="0"))
+    _set_close_row(payloads, "000001", price="1000", high="1000", low="1000")
+
+    frame = _build(payloads, _silver_root(tmp_path, listed={"000001": 1000, "000002": 300}))
+
+    assert frame is not None
+    row = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    assert (row["close"], row["open"], row["high"], row["low"]) == (1000, 0, 0, 0)
+    assert row["change"] == 0
+    assert row["price_state"] == PriceState.ZERO_VOLUME.value
+    assert row["invalid_reason"] is None
+
+
+def test_panel_zero_volume_price_conflict(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    _mutate_row(payloads, DBSEC_DAILY_CHART_SOURCE, f"{ISO}:000001", lambda row: row.update(AcmlVol="0"))
+    _set_close_row(payloads, "000001", price="1001")
+
+    frame = _build(payloads, _silver_root(tmp_path, listed={"000001": 1000, "000002": 300}))
+
+    assert frame is not None
+    row = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    assert row["price_state"] == PriceState.INVALID.value
+    assert row["invalid_reason"] == "zero_volume_price_conflict"
 
 
 def test_ticker_without_value_is_invalid_not_dropped(payloads: FakeCatalog, tmp_path: Path) -> None:
@@ -339,7 +432,7 @@ def test_incomplete_evidence_returns_none(payloads: FakeCatalog, tmp_path: Path)
     [
         (LS_QUOTE_MASTER_SOURCE, ISO, lambda row: row.update(gubun="9"), "missing_market"),
         (LS_QUOTE_MASTER_SOURCE, ISO, lambda row: row.pop("recprice"), "missing_base"),
-        (DBSEC_CLOSING_BAR_SOURCE, f"{ISO}:000001", lambda row: row.update(Prpr=""), "missing_close"),
+        (LS_CLOSE_QUOTE_SOURCE, ISO, lambda row: row.update(price=""), "missing_close"),
         (DBSEC_DAILY_CHART_SOURCE, f"{ISO}:000001", lambda row: row.update(Oprc=""), "missing_daily"),
     ],
 )

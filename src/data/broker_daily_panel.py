@@ -20,6 +20,7 @@ from src.data.dbsec_reconcile import load_dbsec_session_rows
 from src.data.evidence_sources import (
     DBSEC_CLOSING_BAR_SOURCE,
     DBSEC_DAILY_CHART_SOURCE,
+    LS_CLOSE_QUOTE_SOURCE,
     LS_DAILY_QUOTE_SOURCE,
     LS_QUOTE_MASTER_SOURCE,
 )
@@ -38,7 +39,7 @@ __all__ = [
 
 BROKER_PANEL_DIR: Final = "broker_shadow/daily_market"
 BROKER_COMPARE_DIR: Final = "broker_shadow/compare"
-BROKER_PANEL_REVISION: Final = "broker-daily-market-shadow-v1"
+BROKER_PANEL_REVISION: Final = "broker-daily-market-shadow-v2"
 
 _ANSWERED: Final = frozenset({EvidenceStatus.SUCCESS, EvidenceStatus.EMPTY})
 _MARKET_BY_GUBUN: Final = {"1": "KOSPI", "2": "KOSDAQ"}
@@ -149,6 +150,30 @@ def _missing_reason(
     return None
 
 
+def _snapshot_prices(
+    *, snap: Mapping[str, Any] | None, db: Mapping[str, Any], base: int | None
+) -> tuple[int | None, int | None, int | None, int | None, str | None]:
+    """Close, open, high, low and conflict reason from the regular-session snapshot, cross-checked against DB evidence."""
+    price = _optional_int(snap.get("price")) if snap is not None else None
+    high = _optional_int(snap.get("high")) if snap is not None else None
+    low = _optional_int(snap.get("low")) if snap is not None else None
+    if price is None:
+        return None, None, None, None, "missing_close"
+    if db["db_volume"] == 0:
+        # KRX convention for zero-volume names: close = base, O/H/L = 0.
+        if base is None or price != base:
+            return None, None, None, None, "zero_volume_price_conflict"
+        return base, 0, 0, 0, None
+    db_close_bar, db_high, db_low = db["db_close"], db["db_high"], db["db_low"]
+    if db_close_bar is not None and db_close_bar != price:
+        return price, db["db_open"], high, low, "close_conflict"
+    if (high is not None and db_high is not None and high > db_high) or (
+        low is not None and db_low is not None and low < db_low
+    ):
+        return price, db["db_open"], high, low, "range_conflict"
+    return price, db["db_open"], high, low, None
+
+
 def build_broker_session_frame(
     *,
     catalog: ReceiptCatalog,
@@ -162,7 +187,10 @@ def build_broker_session_frame(
     ticker_list = sorted(set(tickers))
     quote_master = catalog.latest(source=LS_QUOTE_MASTER_SOURCE, natural_keys={iso}).get(iso)
     daily_quote = catalog.latest(source=LS_DAILY_QUOTE_SOURCE, natural_keys={iso}).get(iso)
-    if quote_master is None or daily_quote is None or not _success(quote_master) or not _success(daily_quote):
+    close_quote = catalog.latest(source=LS_CLOSE_QUOTE_SOURCE, natural_keys={iso}).get(iso)
+    if quote_master is None or daily_quote is None or close_quote is None:
+        return None
+    if not all(_success(entry) for entry in (quote_master, daily_quote, close_quote)):
         return None
     keys = {f"{iso}:{ticker}" for ticker in ticker_list}
     db_receipts: list[ReceiptIndexEntry] = []
@@ -174,11 +202,14 @@ def build_broker_session_frame(
 
     master_rows = {_text(row, "shcode"): row for row in _envelope_rows(quote_master, session=session)}
     value_rows = {_text(row, "shcode"): row for row in _envelope_rows(daily_quote, session=session)}
+    close_rows = {_text(row, "shcode"): row for row in _envelope_rows(close_quote, session=session)}
     db_rows = {
         str(row["ticker"]): row for row in load_dbsec_session_rows(catalog, session, ticker_list).iter_rows(named=True)
     }
     carried = _carried_listed_shares(silver_root, daily_market_id, session, ticker_list)
-    receipt_hashes = sorted([quote_master.content_hash, daily_quote.content_hash, *(e.content_hash for e in db_receipts)])
+    receipt_hashes = sorted(
+        [quote_master.content_hash, daily_quote.content_hash, close_quote.content_hash, *(e.content_hash for e in db_receipts)]
+    )
     source_hash = hashlib.sha256("\n".join(receipt_hashes).encode("utf-8")).hexdigest()
     available_at = datetime.combine(session, _POLICY.available_time, tzinfo=KRX_TZ)
 
@@ -189,11 +220,13 @@ def build_broker_session_frame(
         db = db_rows[ticker]
         base = _optional_int(master.get("recprice"))
         market = _MARKET_BY_GUBUN.get(_text(master, "gubun"))
-        close = db["db_close"]
-        open_price, high_price, low_price, volume = db["db_open"], db["db_high"], db["db_low"], db["db_volume"]
+        close, open_price, high_price, low_price, conflict = _snapshot_prices(
+            snap=close_rows.get(ticker), db=db, base=base
+        )
+        volume = db["db_volume"]
         value = _optional_int(value_row.get("value"))
         listed = carried.get(ticker)
-        reason = _missing_reason(
+        reason = conflict or _missing_reason(
             base=base,
             market=market,
             close=close,

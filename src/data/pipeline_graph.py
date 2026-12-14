@@ -202,6 +202,7 @@ OPTIONAL_COLLECTION_JOBS: Final[frozenset[str]] = frozenset({
     "dbsec_closing_bar",
     "ls_quote_master",
     "ls_daily_quote",
+    "ls_close_quote",
     "dbsec_series_chart",
 })
 
@@ -1862,6 +1863,12 @@ def _default_collection_steps() -> tuple[CollectionStep, ...]:
             "ls_daily_quote",
             lambda ctx, *, dry_run, emit: _run_ls_quote_collection_step(
                 ctx, "ls_daily_quote", dry_run=dry_run, emit=emit
+            ),
+        ),
+        (
+            "ls_close_quote",
+            lambda ctx, *, dry_run, emit: _run_ls_quote_collection_step(
+                ctx, "ls_close_quote", dry_run=dry_run, emit=emit
             ),
         ),
         (

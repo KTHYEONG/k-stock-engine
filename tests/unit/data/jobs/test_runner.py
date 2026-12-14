@@ -64,6 +64,8 @@ def _provider(*, budget=1000, reserve=10, windows=(), threshold=3, batch=500):  
             token_expiry_margin_seconds=180.0,
             daily_limit=10000,
             quote_final_time_kst="18:10",
+            close_snapshot_start_kst="15:45",
+            close_snapshot_end_kst="15:59",
             quote_batch=50,
         ),
         dbsec=load_provider_policy(load_runtime_config()).dbsec,

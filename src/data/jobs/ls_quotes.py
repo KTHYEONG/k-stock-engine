@@ -1,7 +1,10 @@
 """LS evening evidence jobs: full listing with base prices, then full-day quotes for the same session.
 
-Both jobs are due only for the current KST session, once it is past ``quote_final_time_kst``. A live snapshot
+The evening jobs are due only for the current KST session, once it is past ``quote_final_time_kst``. A live snapshot
 cannot be taken retroactively, so a missed evening stays a permanent gap instead of being back-filled.
+
+The regular-session close snapshot runs inside ``[close_snapshot_start_kst, close_snapshot_end_kst]`` only, so it
+never reads post-16:00 aftermarket values, and it quotes the tickers of the previous session's master.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from src.core.krx_calendar import xkrx_session_calendar
 from src.core.pit import EvidenceKind, PITDataError
 from src.core.time import KRX_TZ
 from src.data.evidence_sources import (
+    LS_CLOSE_QUOTE_SOURCE,
     LS_DAILY_QUOTE_SOURCE,
     LS_QUOTE_MASTER_SOURCE,
     raw_rows_envelope,
@@ -36,6 +40,7 @@ from src.integrations.quota import ProviderQuotaStateStore
 __all__ = [
     "LS_QUOTE_CHUNK_UNITS",
     "LS_QUOTE_JOBS",
+    "LsCloseQuoteJob",
     "LsDailyQuoteJob",
     "LsQuoteMasterJob",
     "build_ls_quote_job_context",
@@ -51,17 +56,46 @@ LS_QUOTE_CHUNK_UNITS: Final = 1
 _PROVIDER_LABEL: Final = "LS"
 
 
-def _due_session(ctx: JobContext) -> date | None:
-    """Current KST session once its evening snapshot window has opened; None otherwise."""
+def _kst_moment(ctx: JobContext) -> datetime:
     moment = ctx.now()
-    moment = (moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)).astimezone(KRX_TZ)
+    return (moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)).astimezone(KRX_TZ)
+
+
+def _session_day(moment: datetime) -> date | None:
+    """The KST day of ``moment`` when it is an XKRX session day; None otherwise."""
     day = moment.date()
     try:
         xkrx_session_calendar(start=day, end=day)
     except ValueError:  # the XKRX calendar raises for a day with no session
         return None
+    return day
+
+
+def _due_session(ctx: JobContext) -> date | None:
+    """Current KST session once its evening snapshot window has opened; None otherwise."""
+    moment = _kst_moment(ctx)
+    day = _session_day(moment)
+    if day is None:
+        return None
     final = datetime.combine(day, time.fromisoformat(ctx.provider.ls.quote_final_time_kst), KRX_TZ)
     return day if moment >= final else None
+
+
+def _close_bounds(ctx: JobContext, session: date) -> tuple[datetime, datetime]:
+    policy = ctx.provider.ls
+    start = datetime.combine(session, time.fromisoformat(policy.close_snapshot_start_kst), KRX_TZ)
+    end = datetime.combine(session, time.fromisoformat(policy.close_snapshot_end_kst), KRX_TZ)
+    return start, end
+
+
+def _close_session(ctx: JobContext) -> date | None:
+    """Current KST session while its regular-session close snapshot window is open; None otherwise."""
+    moment = _kst_moment(ctx)
+    day = _session_day(moment)
+    if day is None:
+        return None
+    start, end = _close_bounds(ctx, day)
+    return day if start <= moment <= end else None
 
 
 def _answered(ctx: JobContext, source: str, key: str) -> bool:
@@ -74,6 +108,12 @@ def _master_entry(ctx: JobContext, key: str) -> ReceiptIndexEntry | None:
     if entry is None or entry.status is not EvidenceStatus.SUCCESS:
         return None
     return entry
+
+
+def _previous_master_entry(ctx: JobContext, key: str) -> ReceiptIndexEntry | None:
+    """Latest SUCCESS listing receipt taken before ``key``'s session; None when no earlier listing exists."""
+    earlier = [known for known in ctx.catalog.successful_keys(source=LS_QUOTE_MASTER_SOURCE) if known < key]
+    return _master_entry(ctx, max(earlier)) if earlier else None
 
 
 def _master_rows(entry: ReceiptIndexEntry) -> list[Mapping[str, object]]:
@@ -200,14 +240,27 @@ class LsDailyQuoteJob:
     source = LS_DAILY_QUOTE_SOURCE
     kind = EvidenceKind.DAILY_MARKET
 
+    def _session(self, ctx: JobContext) -> date | None:
+        return _due_session(ctx)
+
+    def _master(self, ctx: JobContext, key: str) -> ReceiptIndexEntry | None:
+        return _master_entry(ctx, key)
+
+    def _query(self, key: str, master: ReceiptIndexEntry, tickers: Sequence[str], batches: int) -> dict[str, str]:
+        return {
+            "session": key,
+            "batches": str(batches),
+            "tickers_sha256": hashlib.sha256("".join(tickers).encode()).hexdigest(),
+        }
+
     def pending(self, ctx: JobContext) -> Sequence[JobUnit]:
-        session = _due_session(ctx)
+        session = self._session(ctx)
         if session is None:
             return ()
         key = session.isoformat()
         if _answered(ctx, self.source, key):
             return ()
-        master = _master_entry(ctx, key)
+        master = self._master(ctx, key)
         if master is None:
             return ()
         batches = _batches(
@@ -228,9 +281,9 @@ class LsDailyQuoteJob:
         for unit in units:
             session = date.fromisoformat(unit.payload["session"])
             key = session.isoformat()
-            master = _master_entry(ctx, key)
+            master = self._master(ctx, key)
             if master is None:
-                raise PITDataError(f"LS daily quote for {key} requires a SUCCESS master receipt")
+                raise PITDataError(f"LS {self.name} for {key} requires a SUCCESS master receipt")
             tickers = _quote_tickers(_master_rows(master))
             batches = _batches(tickers, int(ctx.provider.ls.quote_batch))
             rows: list[dict[str, object]] = []
@@ -247,11 +300,7 @@ class LsDailyQuoteJob:
                     kind=self.kind,
                     source=self.source,
                     session=session,
-                    query={
-                        "session": key,
-                        "batches": str(len(batches)),
-                        "tickers_sha256": hashlib.sha256("".join(tickers).encode()).hexdigest(),
-                    },
+                    query=self._query(key, master, tickers, len(batches)),
                     rows=rows,
                     retrieved_at=retrieved_at,
                 )
@@ -262,9 +311,39 @@ class LsDailyQuoteJob:
         ctx.collector.health_check()
 
 
+class LsCloseQuoteJob(LsDailyQuoteJob):
+    """t8407 regular-session close, high and low, quoted inside the close window with the previous session's master."""
+
+    name = "ls_close_quote"
+    source = LS_CLOSE_QUOTE_SOURCE
+
+    def _session(self, ctx: JobContext) -> date | None:
+        return _close_session(ctx)
+
+    def _master(self, ctx: JobContext, key: str) -> ReceiptIndexEntry | None:
+        return _previous_master_entry(ctx, key)
+
+    def _query(self, key: str, master: ReceiptIndexEntry, tickers: Sequence[str], batches: int) -> dict[str, str]:
+        return {**super()._query(key, master, tickers, batches), "master_session": master.natural_key}
+
+    def fetch(self, ctx: JobContext, units: Sequence[JobUnit]) -> Sequence[ScopedRawPayload]:
+        payloads = super().fetch(ctx, units)
+        moment = _kst_moment(ctx)
+        for unit in units:
+            _, end = _close_bounds(ctx, date.fromisoformat(unit.payload["session"]))
+            if moment > end:
+                raise ProviderRetryableError(
+                    "LS close snapshot finished after its window; not written",
+                    provider=_PROVIDER_LABEL,
+                    endpoint="t8407",
+                )
+        return payloads
+
+
 LS_QUOTE_JOBS: Mapping[str, JobSpec] = {
     LsQuoteMasterJob.name: LsQuoteMasterJob(),
     LsDailyQuoteJob.name: LsDailyQuoteJob(),
+    LsCloseQuoteJob.name: LsCloseQuoteJob(),
 }
 
 

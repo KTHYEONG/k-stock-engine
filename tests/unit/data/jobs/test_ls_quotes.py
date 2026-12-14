@@ -55,7 +55,10 @@ class _LsQuoteCollector:
         self.calls.append(("quote", tuple(tickers)))
         if self._fail_batch == batch_index:
             raise ProviderRetryableError("LS t8407 throttled", provider="LS", endpoint="/stock/market-data")
-        return tuple({"shcode": ticker, "volume": "1000", "value": "5000"} for ticker in tickers)
+        return tuple(
+            {"shcode": ticker, "volume": "1000", "value": "5000", "price": "10100", "high": "10200", "low": "9900"}
+            for ticker in tickers
+        )
 
     def health_check(self) -> None:
         self.health_checks += 1
@@ -289,3 +292,80 @@ def test_master_rows_fail_closed_on_bad_payloads(tmp_path: Path) -> None:
     for index, bad in enumerate((b"{not json", b'{"rows": "x"}')):
         with pytest.raises(PITDataError):
             _master_rows(_entry(f"bad-{index}.json", bad))
+
+
+PREVIOUS_SESSION = date(2026, 1, 2)
+
+
+def _persist_master_for(runtime, collector, session: date, rows):  # type: ignore[no-untyped-def]
+    from src.data.jobs.ls_quotes import LsQuoteMasterJob
+
+    collector._master = [dict(row) for row in rows]
+    ctx = _ctx(runtime, collector=collector, now=lambda: _kst(session, "18:11"))
+    assert _run(LsQuoteMasterJob(), ctx).status == "complete"
+
+
+def test_close_job_due_only_inside_window(tmp_path: Path) -> None:
+    from src.data.jobs.ls_quotes import LsCloseQuoteJob
+
+    runtime = _runtime(tmp_path)
+    collector = _LsQuoteCollector()
+    _persist_master_for(runtime, collector, PREVIOUS_SESSION, [_master_row("005930")])
+
+    def _units(day: date, hhmm: str):  # type: ignore[no-untyped-def]
+        return LsCloseQuoteJob().pending(_ctx(runtime, collector=collector, now=lambda: _kst(day, hhmm)))
+
+    assert _units(SESSION, "15:44") == ()
+    assert len(_units(SESSION, "15:45")) == 1
+    assert len(_units(SESSION, "15:59")) == 1
+    assert _units(SESSION, "16:00") == ()
+    assert _units(date(2026, 1, 1), "15:50") == ()
+
+
+def test_close_job_uses_previous_session_master(tmp_path: Path) -> None:
+    from src.data.jobs.ls_quotes import LsCloseQuoteJob
+
+    runtime = _runtime(tmp_path)
+    collector = _LsQuoteCollector()
+    _persist_master_for(runtime, collector, SESSION, [_master_row("000660")])
+    ctx = _ctx(runtime, collector=collector, now=lambda: _kst(SESSION, "15:50"))
+
+    assert LsCloseQuoteJob().pending(ctx) == ()
+
+    _persist_master_for(runtime, collector, PREVIOUS_SESSION, [_master_row("005930")])
+    units = LsCloseQuoteJob().pending(ctx)
+    assert len(units) == 1
+    payloads = LsCloseQuoteJob().fetch(ctx, units)
+
+    quoted = [ticker for call in collector.calls if call[0] == "quote" for ticker in call[1]]
+    assert quoted == ["005930"]
+    document = _envelope(payloads[0])
+    assert document["endpoint"] == "t8407"
+    assert document["query"]["master_session"] == PREVIOUS_SESSION.isoformat()
+
+
+def test_close_job_refuses_write_after_window(tmp_path: Path) -> None:
+    from src.data.jobs.ls_quotes import LsCloseQuoteJob
+    from src.integrations.errors import ProviderRetryableError
+
+    clock = {"now": _kst(SESSION, "15:50")}
+
+    class _SlowQuotes(_LsQuoteCollector):
+        def inquire_multi_quote(self, tickers):  # type: ignore[no-untyped-def]
+            clock["now"] = _kst(SESSION, "16:00")
+            return super().inquire_multi_quote(tickers)
+
+    runtime = _runtime(tmp_path)
+    collector = _SlowQuotes()
+    _persist_master_for(runtime, collector, PREVIOUS_SESSION, [_master_row("005930")])
+    ctx = _ctx(runtime, collector=collector, now=lambda: clock["now"])
+    units = LsCloseQuoteJob().pending(ctx)
+
+    with pytest.raises(ProviderRetryableError, match="after its window"):
+        LsCloseQuoteJob().fetch(ctx, units)
+
+
+def test_registry_resolves_close_job() -> None:
+    from src.data.jobs.ls_quotes import resolve_ls_quote_job
+
+    assert resolve_ls_quote_job("ls_close_quote").source == "ls_close_quote"

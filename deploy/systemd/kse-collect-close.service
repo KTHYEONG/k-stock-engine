@@ -1,0 +1,13 @@
+[Unit]
+Description=KSE regular-session close snapshot (Mon-Fri 15:45 KST)
+OnFailure=kse-alert@%n.service
+
+[Service]
+Type=oneshot
+SuccessExitStatus=75
+WorkingDirectory=%h/k-stock-engine
+Environment=TZ=Asia/Seoul
+TimeoutStartSec=10min
+ExecStartPre=/usr/bin/test -f %h/.cache/kis/.host-admission
+ExecStart=%h/.local/lib/kse/kse-run collect-close
+ExecStopPost=-/usr/bin/docker rm -f kse-collect-close

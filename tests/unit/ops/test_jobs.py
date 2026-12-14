@@ -3647,3 +3647,106 @@ def test_series_shadow_skips_missing_krx_rows_and_existing_compare(
 
     assert first["series_compared"] == [DAY.isoformat()]
     assert second["series_compared"] == []
+
+
+def test_collect_close_skips_non_trading_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops.jobs import collect_close
+
+    _trading(monkeypatch, False)
+    calls: list[str] = []
+    monkeypatch.setattr("src.data.pipeline_graph.run_collection_jobs", lambda *a, **k: calls.append("run"))
+
+    assert collect_close(tmp_path, today=DAY, now=_morning_now()) == 0
+
+    assert calls == []
+    assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_close": "SKIPPED"}
+
+
+def test_collect_close_runs_only_close_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops.jobs import CLOSE_COLLECT_STEPS, collect_close
+
+    _trading(monkeypatch, True)
+    seen: list[str] = []
+
+    def _fake(ctx: object, *, dry_run: bool, emit: object, steps: tuple) -> SimpleNamespace:
+        seen.extend(name for name, _ in steps)
+        return _dbsec_ok_report(tuple(name for name, _ in steps))
+
+    monkeypatch.setattr("src.data.pipeline_graph.run_collection_jobs", _fake)
+
+    assert collect_close(tmp_path, today=DAY, now=_morning_now()) == 0
+
+    assert seen == ["ls_close_quote"] == sorted(CLOSE_COLLECT_STEPS)
+    assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_close": "OK"}
+
+
+def test_collect_close_incomplete_snapshot_is_degraded_exit_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.ops.jobs import collect_close
+
+    _trading(monkeypatch, True)
+
+    def _failed(ctx: object, *, dry_run: bool, emit: object, steps: tuple) -> SimpleNamespace:
+        return SimpleNamespace(
+            steps=(SimpleNamespace(job="ls_close_quote", status="failed", done=0, pending_left=1, requests_used=0),),
+        )
+
+    monkeypatch.setattr("src.data.pipeline_graph.run_collection_jobs", _failed)
+
+    assert collect_close(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_close": "DEGRADED"}
+
+
+def test_collect_close_exception_is_degraded_exit_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops.jobs import collect_close
+
+    _trading(monkeypatch, True)
+
+    def _boom(ctx: object, *, dry_run: bool, emit: object, steps: tuple) -> SimpleNamespace:
+        raise PITDataError("catalog unreadable")
+
+    monkeypatch.setattr("src.data.pipeline_graph.run_collection_jobs", _boom)
+
+    assert collect_close(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_close": "DEGRADED"}
+
+
+def test_collect_close_subcommand_is_parsed() -> None:
+    from src.ops import jobs
+
+    assert jobs._parse_args(["collect-close"]).command == "collect-close"
+
+
+@pytest.mark.parametrize("error", [ConfigError("bad broker cfg"), HostBrokerDirNotSharedError("not shared")])
+def test_collect_close_config_error_is_hard_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception,
+) -> None:
+    from src.ops.jobs import collect_close
+
+    _trading(monkeypatch, True)
+
+    def _swallowing_runner(ctx: object, *, dry_run: bool, emit: object, steps: tuple) -> SimpleNamespace:
+        for _, step in steps:
+            with contextlib.suppress(Exception):
+                step(ctx, dry_run=dry_run, emit=emit)
+        return _dbsec_status_report("failed", 0)
+
+    def _raise(*a: object, **k: object) -> object:
+        raise error
+
+    monkeypatch.setattr("src.data.pipeline_graph.run_collection_jobs", _swallowing_runner)
+    monkeypatch.setattr("src.data.pipeline_graph._default_collection_steps", lambda: (("ls_close_quote", _raise),))
+
+    assert collect_close(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert load_run_outcomes(tmp_path / "ops" / "events", DAY) == {"collect_close": "DEGRADED"}
+
+
+def test_main_dispatches_collect_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops import jobs
+
+    seen: list[str] = []
+    monkeypatch.setattr(jobs, "collect_close", lambda root, *, today, now: seen.append("close") or 0)
+
+    assert main(["--data-root", str(tmp_path), "--date", "2026-10-08", "collect-close"]) == 0
+    assert seen == ["close"]

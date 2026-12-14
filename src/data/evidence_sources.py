@@ -40,6 +40,7 @@ __all__ = [
     "KRX_HEDGE_SERIES_SOURCE",
     "KRX_SECURITY_MASTER_SOURCE",
     "KRX_TREND_SERIES_SOURCE",
+    "LS_CLOSE_QUOTE_SOURCE",
     "LS_DAILY_QUOTE_SOURCE",
     "LS_FLOW_SOURCE",
     "LS_QUOTE_MASTER_SOURCE",
@@ -79,6 +80,7 @@ DBSEC_CLOSING_BAR_SOURCE = "dbsec_closing_bar"
 DBSEC_SERIES_CHART_SOURCE = "dbsec_series_chart"
 LS_QUOTE_MASTER_SOURCE = "ls_quote_master"
 LS_DAILY_QUOTE_SOURCE = "ls_daily_quote"
+LS_CLOSE_QUOTE_SOURCE = "ls_close_quote"
 
 _CANONICAL_SEPARATORS = (",", ":")
 _IDENTITY_FIELDS = ("envelope", "provider", "endpoint")
@@ -402,6 +404,16 @@ SOURCE_CONTRACTS: Final[Mapping[str, SourceContract]] = {
             coverage=CoverageShape.KEYED,
             row_fields=frozenset({"shcode", "volume", "value"}),
             query_fields=frozenset({"session", "batches", "tickers_sha256"}),
+        ),
+        SourceContract(
+            source=LS_CLOSE_QUOTE_SOURCE,
+            kind=EvidenceKind.DAILY_MARKET,
+            provider="LS",
+            endpoints=frozenset({"t8407"}),
+            envelope=EnvelopeFormat.RAW_ROWS_V1,
+            coverage=CoverageShape.KEYED,
+            row_fields=frozenset({"shcode", "price", "high", "low"}),
+            query_fields=frozenset({"session", "batches", "tickers_sha256", "master_session"}),
         ),
     )
 }

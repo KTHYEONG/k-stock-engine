@@ -316,6 +316,8 @@ class LsPolicy(BaseModel):
     daily_limit: PositiveInt
     retryable_rsp_codes: tuple[str, ...] = ()
     quote_final_time_kst: str
+    close_snapshot_start_kst: str
+    close_snapshot_end_kst: str
     quote_batch: PositiveInt
 
     @field_validator("app_key_env", "app_secret_env", "broker_dir_env")
@@ -325,12 +327,20 @@ class LsPolicy(BaseModel):
             raise ValueError("LS env names must be non-empty")
         return value
 
-    @field_validator("quote_final_time_kst")
+    @field_validator("quote_final_time_kst", "close_snapshot_start_kst", "close_snapshot_end_kst")
     @classmethod
     def _check_hhmm(cls, value: str) -> str:
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(value)):
             raise ValueError(f"invalid KST time {value!r}: expected HH:MM")
         return str(value)
+
+    @model_validator(mode="after")
+    def _check_close_window(self) -> LsPolicy:
+        start = self.close_snapshot_start_kst
+        end = self.close_snapshot_end_kst
+        if not start < end:
+            raise ValueError(f"close snapshot window {start!r}..{end!r} must start before it ends")
+        return self
 
     @field_validator("quote_batch")
     @classmethod
