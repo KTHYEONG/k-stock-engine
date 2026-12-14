@@ -55,6 +55,7 @@ class IncidentKind(StrEnum):
     AUCTION_OPEN_STREAK = "auction_open_streak"
     CREDENTIAL_EXPIRY = "credential_expiry"
     PRESEAL_BLOCKED = "preseal_blocked"
+    MORNING_BUDGET = "morning_budget"
 
 
 _KIND_VALUES: Final = frozenset(kind.value for kind in IncidentKind)
@@ -113,6 +114,12 @@ PAGE_TEXT: Final[Mapping[IncidentKind, PageText]] = MappingProxyType({
         auto_action="거래일마다 일정대로 자동 재실행됐지만 계속 실패했습니다.",
         next_step="kse-auction-open 로그와 그날 아침 봉인 여부를 확인해 원인을 고치세요.",
     ),
+    IncidentKind.MORNING_BUDGET: PageText(
+        summary="장전 봉인 시간 예산 임박",
+        what="오늘 아침 실행이 제한 시간의 대부분을 썼거나 09시 전 마지막 몇 분 안에 봉인됐습니다.",
+        auto_action="없음. 봉인은 이미 끝났고 자동으로 바뀌는 것은 없습니다.",
+        next_step="오늘 events의 morning 기록에서 refresh_build 단계별 시간(build_s, decide_s, shadow_s)을 확인하고 전일 기록과 비교하세요. parse-cache 적중 수가 0이면 파싱 캐시 지문이 바뀐 것입니다.",
+    ),
     IncidentKind.CREDENTIAL_EXPIRY: PageText(
         summary="자격증명 만료 임박",
         what="만료가 7일 이내이거나 지난 API 키나 토큰이 있습니다.",
@@ -151,6 +158,9 @@ class AlertPolicy:
         })
     )
     audit_unit: str = "kse-daily-audit.service"
+    morning_timeout: timedelta = timedelta(minutes=30)
+    morning_budget_warn_fraction: float = 0.8
+    seal_margin_warn: timedelta = timedelta(minutes=8)
     audit_issue_kinds: Mapping[str, IncidentKind] = field(
         default_factory=lambda: MappingProxyType({
             "decision": IncidentKind.NO_SEAL,
@@ -160,6 +170,7 @@ class AlertPolicy:
             IncidentKind.COLLECT_DBSEC_STREAK.value: IncidentKind.COLLECT_DBSEC_STREAK,
             IncidentKind.AUCTION_OPEN_STREAK.value: IncidentKind.AUCTION_OPEN_STREAK,
             "credential_expiry": IncidentKind.CREDENTIAL_EXPIRY,
+            IncidentKind.MORNING_BUDGET.value: IncidentKind.MORNING_BUDGET,
         })
     )
     closed_day_kinds: frozenset[IncidentKind] = frozenset({IncidentKind.BACKUP_STALE, IncidentKind.CREDENTIAL_EXPIRY})
@@ -179,6 +190,12 @@ class AlertPolicy:
             raise ValueError("credential_notice_days must be unique")
         if any(days <= self.credential_page_days for days in self.credential_notice_days):
             raise ValueError("credential_notice_days must be greater than credential_page_days")
+        if not 0 < self.morning_budget_warn_fraction < 1:
+            raise ValueError("morning_budget_warn_fraction must be in (0, 1)")
+        if self.morning_timeout <= timedelta(0):
+            raise ValueError("morning_timeout must be positive")
+        if self.seal_margin_warn <= timedelta(0):
+            raise ValueError("seal_margin_warn must be positive")
 
 
 DEFAULT_ALERT_POLICY: Final = AlertPolicy()

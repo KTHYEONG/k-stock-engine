@@ -96,7 +96,9 @@ def test_resolved_notice_adds_evidence_line_only_when_given() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [{"streak_threshold": 0}, {"streak_threshold": 5, "streak_lookback_days": 4},
-     {"backup_stale_after": timedelta(0)}],
+     {"backup_stale_after": timedelta(0)}, {"morning_budget_warn_fraction": 0.0},
+     {"morning_budget_warn_fraction": 1.0}, {"morning_timeout": timedelta(0)},
+     {"seal_margin_warn": timedelta(0)}],
 )
 def test_policy_rejects_incoherent_limits(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="must"):

@@ -21,6 +21,9 @@ from typing import Any
 
 import polars as pl
 
+sys.path.insert(0, os.environ.get("KSE_APP_ROOT", "/app"))
+from src.ops.alert_policy import AlertPolicy  # noqa: E402
+
 # Mirrors src.ops.jobs.DBSEC_COLLECT_STEPS; the probe runs as a standalone script, so a test pins the two.
 DBSEC_STEPS = frozenset(
     {
@@ -47,6 +50,21 @@ def a1_verdict(fresh: bool, issues: list[str], known: set[str], criticals: int, 
     if not issues or set(issues) <= known:
         return "PASS"
     return "WARN"
+
+
+def budget_breach(elapsed: Any, sealed_at: Any, day: dt.date, policy: AlertPolicy) -> tuple[bool, float | None]:
+    """Morning used most of its budget, or sealed inside the last minutes before 09:00; also the seal margin in minutes."""
+    margin_min = None
+    thin = False
+    if sealed_at:
+        opened = dt.datetime(day.year, day.month, day.day, 9, tzinfo=dt.timezone(dt.timedelta(hours=9)))
+        margin = opened - dt.datetime.fromisoformat(str(sealed_at))
+        margin_min = round(margin.total_seconds() / 60, 1)
+        thin = dt.timedelta(0) < margin < policy.seal_margin_warn
+    slow = isinstance(elapsed, int | float) and elapsed >= (
+        policy.morning_timeout.total_seconds() * policy.morning_budget_warn_fraction
+    )
+    return slow or thin, margin_min
 
 
 def _count(value: Any) -> int:
@@ -134,15 +152,20 @@ if WIN in ("OPEN", "EOD"):
                 and sealed[-1] == P
                 and str(m.get("sealed_at", "9"))[11:16] < "09:00"
             )  # catch-up seals list several sessions
+            elapsed = m.get("elapsed_s")
+            breach, margin_min = budget_breach(elapsed, m.get("sealed_at"), D, AlertPolicy())
+            verdict = "FAIL" if not ok else ("WARN" if breach else "PASS")
             out(
                 "R1",
-                "PASS" if ok else "FAIL",
+                verdict,
                 outcome=mo["outcome"],
                 reason=mo["reason"] or "-",
                 sealed=m.get("sealed"),
                 sealed_at=str(m.get("sealed_at"))[11:19],
                 wait_s=round(m.get("wait_s", 0)),
                 build_s=round(m.get("build_s", 0)),
+                elapsed_s=round(elapsed) if isinstance(elapsed, int | float) else "-",
+                seal_margin_min=margin_min if margin_min is not None else "-",
                 late=(late or {}).get("outcome", "-"),
             )
 if WIN in ("OPEN", "EOD"):

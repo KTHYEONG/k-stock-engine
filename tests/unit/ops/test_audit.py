@@ -19,11 +19,13 @@ from src.ops.audit import (
     _backup_issue,
     _fresh_divergences,
     _measure_data_root_bytes,
+    _morning_budget_issues,
     _stale_loose_bronze,
     _workspace_paths,
     run_daily_audit,
 )
-from src.ops.run_outcome import record_run_outcome
+from src.ops.alert_policy import DEFAULT_ALERT_POLICY, IncidentKind, audit_incidents
+from src.ops.run_outcome import load_latest_run_event, record_run_outcome
 
 KRX_TZ = ZoneInfo("Asia/Seoul")
 DAY = date(2026, 10, 8)
@@ -423,3 +425,66 @@ def test_far_expiry_is_silent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     heartbeat = run_daily_audit(tmp_path, today=DAY, now=_morning(), registry_path=registry)
     assert heartbeat["open_issues"] == []
     assert heartbeat["critical_incidents"] == []
+
+
+def _record_morning(root: Path, elapsed_s: float) -> None:
+    record_run_outcome(
+        root / "ops" / "events", "morning", "OK", run_date=DAY, now=_morning(), metrics={"elapsed_s": elapsed_s},
+    )
+
+
+def _budget_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed_s: float, sealed: tuple[int, int]) -> dict:
+    monkeypatch.setattr(audit_mod, "trading_day", lambda day: True)
+    _record_all_ok(tmp_path, _morning())
+    _write_status(tmp_path)
+    _record_morning(tmp_path, elapsed_s)
+    monkeypatch.setattr("src.research.operate.read_chain", lambda path: (_decision(DAY, *sealed),))
+    return run_daily_audit(tmp_path, today=DAY, now=_morning())
+
+
+def test_budget_issue_on_slow_morning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    heartbeat = _budget_audit(tmp_path, monkeypatch, 0.85 * 1800, (8, 45))
+    issues = [item for item in heartbeat["open_issues"] if item["key"] == "morning_budget"]
+    assert len(issues) == 1
+    assert "1530s" in issues[0]["text"]
+    assert "morning_budget" in heartbeat["critical_incidents"]
+    assert audit_incidents(heartbeat["open_issues"]) == (IncidentKind.MORNING_BUDGET,)
+
+
+def test_budget_issue_on_thin_seal_margin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    heartbeat = _budget_audit(tmp_path, monkeypatch, 600, (8, 55))
+    assert [item["key"] for item in heartbeat["open_issues"]].count("morning_budget") == 1
+
+
+def test_no_budget_issue_on_normal_morning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    heartbeat = _budget_audit(tmp_path, monkeypatch, 0.5 * 1800, (8, 45))
+    assert not any(item["key"] == "morning_budget" for item in heartbeat["open_issues"])
+
+
+def test_no_budget_issue_without_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.research.operate.read_chain", lambda path: (_decision(DAY, 8, 55),))
+    assert _morning_budget_issues(tmp_path / "ops" / "events", tmp_path / "decisions", DAY, DEFAULT_ALERT_POLICY) == []
+
+
+def test_latest_run_event_keeps_metrics(tmp_path: Path) -> None:
+    events = tmp_path / "ops" / "events"
+    assert load_latest_run_event(events, DAY, "morning") is None
+    _record_morning(tmp_path, 100.0)
+    _record_morning(tmp_path, 200.0)
+    latest = load_latest_run_event(events, DAY, "morning")
+    assert latest is not None
+    assert latest["metrics"] == {"elapsed_s": 200.0}
+
+
+def test_budget_text_carries_phase_timings_and_unknown_seal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record_run_outcome(
+        tmp_path / "ops" / "events", "morning", "OK", run_date=DAY, now=_morning(),
+        metrics={"elapsed_s": 1600.0, "build_s": 900.0, "decide_s": 30.0, "shadow_s": 12.5},
+    )
+    monkeypatch.setattr("src.research.operate.read_chain", lambda path: ())
+    issues = _morning_budget_issues(tmp_path / "ops" / "events", tmp_path / "decisions", DAY, DEFAULT_ALERT_POLICY)
+    assert [key for key, _ in issues] == ["morning_budget"]
+    text = issues[0][1]
+    assert "build_s=900.0s" in text
+    assert "shadow_s=12.5s" in text
+    assert "seal time unknown" in text

@@ -1113,3 +1113,30 @@ def test_collect_close_timer_runs_weekday_1545_without_catch_up() -> None:
     assert "Unit=kse-collect-close.service" in timer
     assert "OnFailure=kse-alert@%n.service" in service
     assert _exec_start(service).endswith("kse-run collect-close")
+
+
+def test_morning_policy_timeout_matches_unit() -> None:
+    from datetime import timedelta
+
+    from src.ops.alert_policy import AlertPolicy
+
+    unit = (REPO / "deploy" / "systemd" / "kse-morning.service").read_text(encoding="utf-8")
+    match = re.search(r"^TimeoutStartSec=(\d+)min$", unit, re.MULTILINE)
+    assert match is not None
+    assert timedelta(minutes=int(match.group(1))) == AlertPolicy().morning_timeout
+
+
+def test_probe_r1_warns_on_slow_morning() -> None:
+    import datetime as dt
+
+    from src.ops.alert_policy import AlertPolicy
+
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"), filename=str(PROBE))
+    fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "budget_breach")
+    namespace: dict[str, object] = {"dt": dt, "Any": object, "AlertPolicy": AlertPolicy}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(PROBE), "exec"), namespace)  # noqa: S102
+    budget_breach = namespace["budget_breach"]
+    day = dt.date(2026, 12, 14)
+    assert budget_breach(0.85 * 1800, "2026-12-14T08:45:00+09:00", day, AlertPolicy()) == (True, 15.0)
+    assert budget_breach(600, "2026-12-14T08:55:00+09:00", day, AlertPolicy()) == (True, 5.0)
+    assert budget_breach(900, "2026-12-14T08:45:00+09:00", day, AlertPolicy()) == (False, 15.0)

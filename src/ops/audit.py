@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Final
@@ -21,7 +22,7 @@ from src.ops.alert_policy import (
 )
 from src.ops.credential_expiry import ExpiringCredential, load_kse_credentials
 from src.ops.guards import trading_day
-from src.ops.run_outcome import load_run_outcomes
+from src.ops.run_outcome import load_latest_run_event, load_run_outcomes
 
 __all__ = ["AUDIT_HEARTBEAT_RELPATH", "BRONZE_PRUNE_AFTER", "EXPECTED_JOBS", "run_daily_audit"]
 
@@ -187,6 +188,50 @@ def _decision_issues(decisions_dir: Path, today: date) -> list[tuple[str, str]]:
     return []
 
 
+def _morning_budget_issues(
+    events_root: Path, decisions_dir: Path, today: date, policy: AlertPolicy
+) -> list[tuple[str, str]]:
+    from src.research.operate import read_chain
+
+    try:
+        event = load_latest_run_event(Path(events_root), today, "morning")
+        metrics = event.get("metrics") if event is not None else None
+        if not isinstance(metrics, Mapping):
+            return []
+        elapsed = metrics.get("elapsed_s")
+        if not isinstance(elapsed, int | float) or isinstance(elapsed, bool):
+            return []
+        sealed_times = [
+            item.sealed_at if item.sealed_at.tzinfo is not None else item.sealed_at.replace(tzinfo=KRX_TZ)
+            for item in read_chain(Path(decisions_dir))
+            if item.execution_session == today
+        ]
+    except (ValueError, OSError, KeyError, TypeError):
+        return []
+    opened = datetime(today.year, today.month, today.day, _OPEN_HOUR, tzinfo=KRX_TZ)
+    margin: timedelta | None = None
+    if sealed_times:
+        margin = opened - max(sealed_times).astimezone(KRX_TZ)
+    budget = policy.morning_timeout.total_seconds()
+    slow = elapsed >= budget * policy.morning_budget_warn_fraction
+    thin = margin is not None and timedelta(0) < margin < policy.seal_margin_warn
+    if not (slow or thin):
+        return []
+    parts = [f"morning run used {elapsed:.0f}s of the {budget:.0f}s budget"]
+    timings = [
+        f"{name}={metrics[name]:.1f}s"
+        for name in ("build_s", "decide_s", "shadow_s")
+        if isinstance(metrics.get(name), int | float) and not isinstance(metrics.get(name), bool)
+    ]
+    if timings:
+        parts.append(", ".join(timings))
+    parts.append(
+        f"seal margin {margin.total_seconds() / 60:.1f} min before 09:00" if margin is not None
+        else "seal time unknown"
+    )
+    return [("morning_budget", "; ".join(parts))]
+
+
 def run_daily_audit(
     data_root: Path,
     *,
@@ -218,6 +263,9 @@ def run_daily_audit(
                 open_issues.append({"key": job, "text": f"{job} ended {outcome}"})
         decisions_dir, shadow_dir, bronze_root = _workspace_paths(root)
         open_issues.extend({"key": key, "text": text} for key, text in _decision_issues(decisions_dir, today))
+        open_issues.extend(
+            {"key": key, "text": text} for key, text in _morning_budget_issues(_events_root(root), decisions_dir, today, policy)
+        )
         fresh = _fresh_divergences(shadow_dir, today - timedelta(days=1))
         if fresh:
             open_issues.append({"key": "divergence", "text": f"{len(fresh)} fresh divergence file(s)"})

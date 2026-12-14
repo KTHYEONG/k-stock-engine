@@ -10,7 +10,7 @@ from typing import Final
 
 from src.core.time import KRX_TZ
 
-__all__ = ["OUTCOMES", "load_run_outcomes", "record_run_outcome"]
+__all__ = ["OUTCOMES", "load_latest_run_event", "load_run_outcomes", "record_run_outcome"]
 
 OUTCOMES: Final = ("OK", "DEGRADED", "NO_DECISION", "SKIPPED")
 
@@ -51,15 +51,26 @@ def record_run_outcome(
     return event
 
 
+def _read_run_events(events_root: Path, run_date: date) -> list[dict[str, object]]:
+    """Every outcome event recorded for the date, in file order."""
+    target = Path(events_root) / run_date.strftime("%Y-%m") / f"{run_date.isoformat()}.jsonl"
+    if not target.is_file():
+        return []
+    return [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
 def load_run_outcomes(events_root: Path, run_date: date) -> dict[str, str]:
     """Latest outcome per job for the date."""
-    target = Path(events_root) / run_date.strftime("%Y-%m") / f"{run_date.isoformat()}.jsonl"
     latest: dict[str, str] = {}
-    if not target.is_file():
-        return latest
-    for line in target.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        payload = json.loads(line)
+    for payload in _read_run_events(events_root, run_date):
         latest[str(payload["job"])] = str(payload["outcome"])
+    return latest
+
+
+def load_latest_run_event(events_root: Path, run_date: date, job: str) -> Mapping[str, object] | None:
+    """Latest full outcome event (including ``metrics``) of ``job`` for the date, or None."""
+    latest: Mapping[str, object] | None = None
+    for payload in _read_run_events(events_root, run_date):
+        if str(payload["job"]) == job:
+            latest = payload
     return latest
