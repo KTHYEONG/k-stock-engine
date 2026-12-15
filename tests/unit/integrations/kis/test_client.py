@@ -253,11 +253,9 @@ def test_call_rejects_invalid_json_and_non_object(tmp_path) -> None:
         client.inquire_price("005930")
 
 
-def test_post_paths_and_hashkey(tmp_path) -> None:
-    import pytest
+def test_place_order_sends_single_post_without_hashkey(tmp_path) -> None:
     from types import SimpleNamespace
 
-    from src.integrations.errors import ProviderTerminalError
     from src.integrations.kis.client import KisClient, KisCredentials
 
     client = KisClient(
@@ -266,24 +264,22 @@ def test_post_paths_and_hashkey(tmp_path) -> None:
         policy=_policy(),
     )
     client.ensure_token = lambda: "token"  # type: ignore[method-assign]
-    posts: list[dict] = []
+    posts: list[tuple[str, dict]] = []
 
-    def fake_post(*_a, **_kw):
-        posts.append(dict(_kw.get("json") or {}))
-        return SimpleNamespace(status_code=200, headers={}, json=lambda: {"rt_cd": "0", "HASH": "h"})
+    def fake_post(url, *_a, **kw):
+        posts.append((str(url), dict(kw.get("headers") or {})))
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: {"rt_cd": "0", "output": {"ODNO": "1"}})
 
     client.session = SimpleNamespace(get=lambda *_a, **_k: None, post=fake_post)  # type: ignore[assignment]
     client._sync_session()
 
-    assert client.get_hashkey({"a": 1}) == "h"
+    client.place_order("005930", "buy", 1, market=_MARKET, session=_SESSION, rules=_RULES)
 
-    def no_hash(*_a, **_kw):
-        return SimpleNamespace(status_code=200, headers={}, json=lambda: {"rt_cd": "0"})
-
-    client.session = SimpleNamespace(get=lambda *_a, **_k: None, post=no_hash)  # type: ignore[assignment]
-    client._sync_session()
-    with pytest.raises(ProviderTerminalError, match="hashkey"):
-        client.get_hashkey({"a": 1})
+    assert len(posts) == 1
+    url, headers = posts[0]
+    assert url.endswith("/uapi/domestic-stock/v1/trading/order-cash")
+    assert "hashkey" not in {k.lower() for k in headers}
+    assert headers["tr_id"] == "VTTC0012U"
 
 
 def test_malformed_outputs_and_balance_and_psbl(tmp_path) -> None:
@@ -331,7 +327,7 @@ def test_limit_order_math_and_post(tmp_path) -> None:
     )
     bodies: list[dict] = []
 
-    def fake_call(*, method, path, tr_id=None, params=None, body=None, include_auth=True, use_hashkey=False):
+    def fake_call(*, method, path, tr_id=None, params=None, body=None, include_auth=True):
         bodies.append(dict(body or {}))
         return {"rt_cd": "0", "output": {}}
 
@@ -412,7 +408,7 @@ def _search_client(monkeypatch=None, response=None):
     calls: list[dict] = []
     payload = {'output': response} if response is not None else {'output': {'std_idst_clsf_cd': '032604'}}
 
-    def fake_call(*, method, path, tr_id=None, params=None, body=None, include_auth=True, use_hashkey=False):
+    def fake_call(*, method, path, tr_id=None, params=None, body=None, include_auth=True):
         calls.append({'method': method, 'path': path, 'tr_id': tr_id, 'params': dict(params or {})})
         return dict(payload)
 
@@ -585,7 +581,7 @@ def test_asking_price_exp_ccn_sends_documented_request(tmp_path) -> None:
     )
     calls: list[dict] = []
 
-    def fake_call(*, method, path, tr_id=None, params=None, body=None, include_auth=True, use_hashkey=False):
+    def fake_call(*, method, path, tr_id=None, params=None, body=None, include_auth=True):
         calls.append({"method": method, "path": path, "tr_id": tr_id, "params": dict(params or {})})
         return {"rt_cd": "0", "output": {}}
 

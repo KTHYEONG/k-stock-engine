@@ -264,7 +264,6 @@ class KisClient:
         tr_cont: str = "",
         custtype: str = "P",
         include_auth: bool = True,
-        hashkey: str | None = None,
     ) -> dict[str, str]:
         headers = {
             "content-type": "application/json; charset=utf-8",
@@ -278,8 +277,6 @@ class KisClient:
             headers["tr_cont"] = tr_cont
         if include_auth:
             headers["authorization"] = f"Bearer {self.ensure_token()}"
-        if hashkey:
-            headers["hashkey"] = hashkey
         return headers
 
     def _classify_business(self, payload: dict[str, Any], *, endpoint: str) -> None:
@@ -303,13 +300,9 @@ class KisClient:
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
         include_auth: bool = True,
-        use_hashkey: bool = False,
     ) -> dict[str, Any]:
         request_body = body or {}
-        hashkey = None
-        if use_hashkey and request_body:
-            hashkey = self.get_hashkey(request_body)
-        headers = self._headers(tr_id=tr_id, include_auth=include_auth, hashkey=hashkey)
+        headers = self._headers(tr_id=tr_id, include_auth=include_auth)
         endpoint = path
         store = self._token_store if include_auth else None
 
@@ -347,13 +340,6 @@ class KisClient:
             refreshed = store.ensure(self._post_token, rejected=sent_token)
             return _send({**headers, "authorization": f"Bearer {refreshed}"}, defer_token_rejection=False)
         return payload
-
-    def get_hashkey(self, data: dict[str, Any]) -> str:
-        payload = self._call(method="POST", path="/uapi/hashkey", body=data, include_auth=False)
-        hashkey = payload.get("HASH")
-        if not hashkey:
-            raise ProviderTerminalError(f"Failed to get hashkey: {payload}", provider="KIS", endpoint="/uapi/hashkey")
-        return str(hashkey)
 
     def inquire_price(self, symbol: str) -> dict[str, Any]:
         if not symbol or not symbol.strip():
@@ -531,7 +517,7 @@ class KisClient:
             "ORD_UNPR": ord_unpr,
             "EXCG_ID_DVSN_CD": exchange_code,
         }
-        return self._call(method="POST", path="/uapi/domestic-stock/v1/trading/order-cash", tr_id=tr_id, body=body, use_hashkey=True)
+        return self._call(method="POST", path="/uapi/domestic-stock/v1/trading/order-cash", tr_id=tr_id, body=body)
 
     @staticmethod
     def parse_positions(output1: list[dict[str, Any]]) -> dict[str, int]:
