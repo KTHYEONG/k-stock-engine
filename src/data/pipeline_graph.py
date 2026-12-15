@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -37,6 +38,9 @@ _LOG = logging.getLogger(__name__)
 _NON_STALENESS_PARAMS: Final = frozenset({"decision_time"})
 
 
+_PROC_ROOT: Final = Path("/proc")
+
+
 def _status_field_mb(field: str, *, proc_root: Path) -> float | None:
     """One ``kB`` field of ``/proc/self/status`` in MB, None when unavailable."""
     try:
@@ -53,6 +57,16 @@ def _status_field_mb(field: str, *, proc_root: Path) -> float | None:
 def node_peak_rss_mb(*, proc_root: Path = Path("/proc")) -> float | None:
     """Peak resident set in MB since the last reset."""
     return _status_field_mb("VmHWM", proc_root=proc_root)
+
+
+def peak_rss_label(*, proc_root: Path = _PROC_ROOT) -> str:
+    """Peak resident set in whole MB for journal lines, ``na`` when unreadable.
+
+    Reads this process's own VmHWM (since the last reset), so a parent's
+    high-water mark inherited across fork/exec never leaks into the value.
+    """
+    value = _status_field_mb("VmHWM", proc_root=proc_root)
+    return "na" if value is None else str(int(value))
 
 
 def current_rss_mb(*, proc_root: Path = Path("/proc")) -> float | None:
@@ -1270,6 +1284,7 @@ def plan_refresh(ctx: RefreshContext) -> tuple[BuildNode, ...]:
     differs from the registered manifest, or any upstream node is stale.
     A registry kind outside the scope graph fails closed.
     """
+    started = time.monotonic()
     snapshot = dict(ctx.registry.snapshot())
     known_kinds = {node.kind for node in _VALIDATED_GRAPH}
     unknown = sorted(set(snapshot) - known_kinds)
@@ -1290,6 +1305,7 @@ def plan_refresh(ctx: RefreshContext) -> tuple[BuildNode, ...]:
             stale.add(node.kind)
             plan.append(node)
             continue
+        preview_started = time.monotonic()
         try:
             expected = _PREVIEW_FNS[node.kind](ctx)
         except Exception as exc:  # noqa: BLE001 - any unreadable input means rebuild, build fails loudly
@@ -1297,9 +1313,20 @@ def plan_refresh(ctx: RefreshContext) -> tuple[BuildNode, ...]:
             stale.add(node.kind)
             plan.append(node)
             continue
+        finally:
+            _LOG.info(
+                "[DATA] stage=refresh_preview kind=%s elapsed_s=%.1f", node.kind, time.monotonic() - preview_started
+            )
         if not _expected_matches_registered(expected, dataset_dir):
             stale.add(node.kind)
             plan.append(node)
+    _LOG.info(
+        "[DATA] stage=plan_refresh nodes=%d planned=%d elapsed_s=%.1f peak_rss_mb=%s",
+        len(_VALIDATED_GRAPH),
+        len(plan),
+        time.monotonic() - started,
+        peak_rss_label(),
+    )
     return tuple(plan)
 
 

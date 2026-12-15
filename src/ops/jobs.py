@@ -155,6 +155,16 @@ def _peak_rss_mb() -> float:
     return 0.0  # pragma: no cover - Linux always provides resource
 
 
+def _log_morning_phase(name: str, started: float) -> None:
+    """One journal line per morning phase; the events record keeps the same timings."""
+    from src.data.pipeline_graph import peak_rss_label  # lazy: keeps polars out of the small ops jobs
+
+    _LOG.info(
+        "[SYS] stage=morning_phase name=%s elapsed_s=%.1f peak_rss_mb=%s",
+        name, time.monotonic() - started, peak_rss_label(),
+    )
+
+
 def _node_peak_metrics(report: object) -> dict[str, float]:
     """Per-node peak RSS in MB, rounded for events; empty when unavailable."""
     try:
@@ -1116,6 +1126,7 @@ def _run_seal_phases(
     mark = time.monotonic()
     relay = _import_kind_relay(root, now=_aware(now()))
     relay_s = time.monotonic() - mark
+    _log_morning_phase("relay", mark)
     phase = "build"
     build_report: object = None
     phase_peaks: dict[str, float] = {}
@@ -1128,14 +1139,17 @@ def _run_seal_phases(
         build_report = _build_all(root, decision_time=_aware(now()))
         _note_phase_peak(phase_peaks, "build")
         build_s = time.monotonic() - mark
+        _log_morning_phase("build", mark)
         mark = time.monotonic()
         reset_peak_rss()
         from src.research.cli import _decide_context
 
         resolved = _decide_context(argparse.Namespace(scope_config=None, data_root=root), _SEAL_TAIL_SESSIONS)
+        _log_morning_phase("decide_context", mark)
         sealed = _decide_phase(root, resolved=resolved)
         _note_phase_peak(phase_peaks, "decide")
         decide_s = time.monotonic() - mark
+        _log_morning_phase("decide", mark)
         sealed_at = _sealed_at_for(_research_paths(root).decisions, today)
         if sealed_at is None:
             raise PITDataError("no sealed decision for today's execution session")
@@ -1145,6 +1159,7 @@ def _run_seal_phases(
         _shadow_phase(root, resolved=resolved)
         _note_phase_peak(phase_peaks, "shadow")
         shadow_s = time.monotonic() - mark
+        _log_morning_phase("shadow", mark)
     except StaleInvestorFlowError as exc:
         from dataclasses import asdict
 

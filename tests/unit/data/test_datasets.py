@@ -948,3 +948,43 @@ def test_spool_releases_frame_and_publication_owns_a_copy(tmp_path: Path) -> Non
         assert verify_dataset(published.path, known_ids=lambda _dataset_id: True).passed
     assert not source.exists()
     assert read_dataset(published.path).collect().equals(_frame())
+
+
+def test_verify_and_universe_sessions_log_timing_without_changing_verdicts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from tests.fixtures.journal_lines import assert_timing_line_safe
+
+    published = publish_dataset(
+        layer_root=tmp_path / "silver",
+        identity=_identity(kind="ordinary_universe", layer=DatasetLayer.SILVER),
+        partitions={"session=2024-01-02/part.parquet": pl.DataFrame({"session": [date(2024, 1, 2)]})},
+    )
+    broken = publish_dataset(
+        layer_root=tmp_path / "broken",
+        identity=_identity(kind="daily_market", layer=DatasetLayer.SILVER),
+        partitions={"part.parquet": _frame()},
+    )
+    raw = _valid_manifest(broken)
+    raw["partitions"][0]["rows"] = 2
+    raw["rows"] = 2
+    _write_raw_manifest(broken, raw)
+
+    with caplog.at_level(logging.INFO, logger="src.data.datasets"):
+        good = verify_dataset(published.path, known_ids=lambda _dataset_id: True)
+        bad = verify_dataset(broken.path, known_ids=lambda _dataset_id: True)
+        universe_sessions(tmp_path / "silver", published.dataset_id)
+    assert good.passed
+    assert not bad.passed
+    lines = [record.getMessage() for record in caplog.records]
+    assert [line.split(" elapsed_s=")[0] for line in lines] == [
+        f"[DATA] stage=verify_dataset id={published.dataset_id} rows=1",
+        f"[DATA] stage=verify_dataset id={broken.dataset_id} rows=2",
+        f"[DATA] stage=verify_dataset id={published.dataset_id} rows=1",
+        f"[DATA] stage=universe_sessions id={published.dataset_id} sessions=1",
+    ]
+    for line in lines:
+        assert_timing_line_safe(line)
+

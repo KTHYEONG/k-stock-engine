@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -2665,3 +2666,70 @@ def test_build_with_peak_logs_start_rss(
     else:
         assert starts[0] == f"{expected} rss_start_mb=2"
 
+
+def test_plan_refresh_logs_preview_and_total_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    import src.data.pipeline_graph as graph
+    from src.data.datasets import DatasetIdentity, DatasetLayer, PublishedDataset, publish_dataset
+    from tests.fixtures.journal_lines import assert_timing_line_safe
+
+    identities = {
+        kind: DatasetIdentity(kind=kind, layer=DatasetLayer.SILVER, policy_version="v1", inputs={}, params={})
+        for kind in ("alpha", "beta")
+    }
+
+    def build(kind: str):
+        def run(inner_ctx: RefreshContext, inputs: Mapping[str, str]) -> PublishedDataset:
+            import polars as pl
+
+            result = publish_dataset(
+                layer_root=inner_ctx.runtime.workspace.silver_root,
+                identity=identities[kind],
+                partitions={"part.parquet": pl.DataFrame({"value": [1]})},
+            )
+            return PublishedDataset(dataset_id=result.dataset_id, path=result.path, rows=result.rows)
+
+        return run
+
+    nodes = tuple(BuildNode(kind=kind, inputs=(), bronze_sources=(), build=build(kind)) for kind in identities)
+    monkeypatch.setattr(graph, "_VALIDATED_GRAPH", nodes)
+    broken = {"beta": False}
+
+    def preview(kind: str):
+        def run(_ctx: RefreshContext) -> DatasetIdentity:
+            if broken.get(kind):
+                raise OSError("unreadable")
+            return identities[kind]
+
+        return run
+
+    for kind in identities:
+        monkeypatch.setitem(graph._PREVIEW_FNS, kind, preview(kind))
+    ctx = build_refresh_context(_scope_runtime(tmp_path), decision_time=DECISION_TIME)
+    assert run_refresh(ctx, dry_run=False, emit=lambda _event: None).status == "complete"
+
+    broken["beta"] = True
+    with caplog.at_level(logging.INFO, logger=graph.__name__):
+        plan = plan_refresh(ctx)
+    assert [node.kind for node in plan] == ["beta"]
+    lines = [record.getMessage() for record in caplog.records if "stage=refresh_preview" in record.getMessage()
+             or "stage=plan_refresh" in record.getMessage()]
+    assert [line.split(" elapsed_s=")[0] for line in lines[:-1]] == [
+        "[DATA] stage=refresh_preview kind=alpha", "[DATA] stage=refresh_preview kind=beta",
+    ]
+    assert re.fullmatch(
+        r"\[DATA\] stage=plan_refresh nodes=2 planned=1 elapsed_s=\d+\.\d peak_rss_mb=(?:\d+|na)", lines[-1]
+    )
+    for line in lines:
+        assert_timing_line_safe(line)
+
+
+
+def test_peak_rss_label_reads_own_hwm_or_reports_na(tmp_path: Path) -> None:
+    from src.data.pipeline_graph import peak_rss_label
+
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self" / "status").write_text("VmHWM:\t  2048 kB\nVmRSS:\t  1024 kB\n", encoding="utf-8")
+    assert peak_rss_label(proc_root=tmp_path) == "2"
+    assert peak_rss_label(proc_root=tmp_path / "missing") == "na"

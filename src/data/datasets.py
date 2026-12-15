@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import shutil
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -20,6 +22,8 @@ import polars as pl
 
 from src.core.digest import dataset_digest as dataset_digest
 from src.core.pit import PITDataError
+
+_LOG = logging.getLogger(__name__)
 
 MANIFEST_NAME: Final = "manifest.json"
 SCHEMA_VERSION: Final = "dataset-manifest-v2"
@@ -386,6 +390,15 @@ def load_manifest(dataset_dir: Path) -> DatasetManifest:
 def verify_dataset(dataset_dir: Path, *, known_ids: Callable[[str], bool]) -> DatasetVerification:
     """Verify hashes, row counts, identity, lineage, and recorded quality gates."""
 
+    started = time.monotonic()
+    result = _verify_dataset_unlogged(dataset_dir, known_ids=known_ids)
+    _LOG.info(
+        "[DATA] stage=verify_dataset id=%s rows=%d elapsed_s=%.2f", result.dataset_id, result.rows, time.monotonic() - started
+    )
+    return result
+
+
+def _verify_dataset_unlogged(dataset_dir: Path, *, known_ids: Callable[[str], bool]) -> DatasetVerification:
     directory = Path(dataset_dir)
     try:
         manifest = load_manifest(directory)
@@ -567,6 +580,7 @@ def file_sha256(path: Path) -> str:
 def universe_sessions(silver_root: Path, universe_id: str) -> tuple[str, tuple[date, ...]]:
     """Return the explicit ordinary-universe dataset id and ordered sessions."""
 
+    started = time.monotonic()
     dataset = Path(silver_root) / universe_id
     try:
         raw = json.loads((dataset / MANIFEST_NAME).read_text(encoding="utf-8"))
@@ -610,6 +624,12 @@ def universe_sessions(silver_root: Path, universe_id: str) -> tuple[str, tuple[d
             if sessions and value <= sessions[-1]:
                 raise PITDataError("ordinary-universe partitions are not strictly ordered")
             sessions.append(value)
+    _LOG.info(
+        "[DATA] stage=universe_sessions id=%s sessions=%d elapsed_s=%.2f",
+        universe_id,
+        len(sessions),
+        time.monotonic() - started,
+    )
     return universe_id, tuple(sessions)
 
 

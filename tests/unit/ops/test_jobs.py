@@ -1632,6 +1632,24 @@ def test_morning_records_peak_rss(
     assert event["metrics"]["peak_rss_mb"] == 123.5
 
 
+def test_morning_logs_one_timing_line_per_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from tests.fixtures.journal_lines import assert_timing_line_safe
+
+    _morning_stubs(monkeypatch, [], datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
+    monkeypatch.setattr(jobs, "_wait_for_krx", lambda *a, **k: jobs.KrxWait(True, 1, 0, None, False))
+    clock = _Clock(_morning_now())
+    with caplog.at_level(logging.INFO, logger=jobs.__name__):
+        assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 0
+    lines = [r.getMessage() for r in caplog.records if "stage=morning_phase" in r.getMessage()]
+    assert [line.split(" elapsed_s=")[0] for line in lines] == [
+        f"[SYS] stage=morning_phase name={name}" for name in ("relay", "build", "decide_context", "decide", "shadow")
+    ]
+    for line in lines:
+        assert_timing_line_safe(line)
+
+
 def _report_with_peaks(peaks: object) -> SimpleNamespace:
     return SimpleNamespace(blocking_job=None, degraded_jobs=(), planned=["a"], built=["a"],
                            node_peak_rss_mb=peaks)
