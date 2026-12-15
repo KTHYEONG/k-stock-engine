@@ -1086,6 +1086,18 @@ def test_a1_known_only_is_pass() -> None:
     assert verdict(True, [], {"bronze_loose"}, 0, 0, 0) == "PASS"
 
 
+def test_a1_audit_running_is_detected_from_unit_state() -> None:
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"), filename=str(PROBE))
+    fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "audit_running")
+    namespace: dict[str, object] = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(PROBE), "exec"), namespace)  # noqa: S102
+    running = namespace["audit_running"]
+    assert running(["", "activating", ""]) is True
+    assert running(["success", "inactive", ""]) is False
+    assert running([]) is False
+    assert 'reason="audit_running"' in PROBE.read_text(encoding="utf-8")
+
+
 def test_a1_wiring_uses_verdict_in_both_branches() -> None:
     text = PROBE.read_text(encoding="utf-8")
     assert text.count('"A1",\n            a1_verdict(') == 1

@@ -52,6 +52,11 @@ def a1_verdict(fresh: bool, issues: list[str], known: set[str], criticals: int, 
     return "WARN"
 
 
+def audit_running(unit: list[str]) -> bool:
+    """True while the systemd show values (Result/ActiveState/DropInPaths) say the audit unit is still running."""
+    return any(value in ("activating", "active", "reloading") for value in unit[:2])
+
+
 def b3_fresh(
     updated: dt.datetime | None,
     want: dt.datetime | None,
@@ -811,6 +816,9 @@ outbox = _count(F["outbox"])
 if WIN == "EOD":
     if NOW.time() < dt.time(21, 42):
         out("A1", "UNKNOWN", reason="before_21:42")
+    elif hb.get("snapshot_date") != str(D) and audit_running(F["units"].get("daily-audit") or []):
+        # The 21:40 audit runs ~9 min and writes its heartbeat only on exit.
+        out("A1", "UNKNOWN", reason="audit_running", snapshot=hb.get("snapshot_date"))
     else:
         fresh = hb.get("snapshot_date") == str(D) and fin is not None and fin.time() >= dt.time(21, 40)
         out(
