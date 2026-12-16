@@ -19,6 +19,8 @@ from types import MappingProxyType
 from typing import Final, cast
 
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from src.core.digest import dataset_digest as dataset_digest
 from src.core.pit import PITDataError
@@ -398,6 +400,18 @@ def verify_dataset(dataset_dir: Path, *, known_ids: Callable[[str], bool]) -> Da
     return result
 
 
+def _partition_row_count(path: Path) -> int:
+    """Row count as the polars scan reports it; the Parquet footer is used only when it provably agrees."""
+    if not any(marker in str(path) for marker in ("*", "?", "[")):
+        try:
+            metadata = pq.read_metadata(path)
+        except (OSError, pa.ArrowException, TypeError, ValueError):
+            metadata = None
+        if metadata is not None and len(set(metadata.schema.names)) == len(metadata.schema.names):
+            return int(metadata.num_rows)
+    return int(pl.scan_parquet(path).select(pl.len()).collect().item())
+
+
 def _verify_dataset_unlogged(dataset_dir: Path, *, known_ids: Callable[[str], bool]) -> DatasetVerification:
     directory = Path(dataset_dir)
     try:
@@ -436,10 +450,9 @@ def _verify_dataset_unlogged(dataset_dir: Path, *, known_ids: Callable[[str], bo
             )
             continue
         try:
-            actual_rows = int(pl.scan_parquet(path).select(pl.len()).collect().item())
-        except (OSError, pl.exceptions.PolarsError, TypeError, ValueError) as exc:
+            actual_rows = _partition_row_count(path)
+        except (OSError, pl.exceptions.PolarsError, TypeError, ValueError):
             failures.append(f"unreadable dataset partition: {partition.path}")
-            _ = exc
             continue
         if actual_rows != partition.rows:
             failures.append(

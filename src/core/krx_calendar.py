@@ -62,14 +62,13 @@ def xkrx_session_calendar(start: date | None = None, end: date | None = None) ->
 
 
 def _session_opens(calendar: xcals.ExchangeCalendar, lo: date, hi: date) -> SessionCalendar:
+    selected = calendar.opens[(calendar.opens.index.date >= lo) & (calendar.opens.index.date <= hi)]
     opens: list[object] = []
-    for label in calendar.sessions:
-        day = label.date()
-        if lo <= day <= hi:
-            instant = calendar.session_open(label).to_pydatetime()
-            if instant.tzinfo is None:  # pragma: no cover - upstream always aware
-                raise ValueError(f"XKRX session open is naive for {day}")
-            opens.append(instant)
+    for label, stamp in selected.items():
+        instant = stamp.to_pydatetime()
+        if instant.tzinfo is None:  # pragma: no cover - upstream always aware
+            raise ValueError(f"XKRX session open is naive for {label.date()}")
+        opens.append(instant)
     if not opens:
         raise ValueError(f"no XKRX session in range {lo}..{hi}")
     return SessionCalendar(tuple(sorted(opens)))  # type: ignore[arg-type]

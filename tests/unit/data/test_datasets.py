@@ -988,3 +988,102 @@ def test_verify_and_universe_sessions_log_timing_without_changing_verdicts(
     for line in lines:
         assert_timing_line_safe(line)
 
+
+
+def test_footer_row_count_matches_polars_scan(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    source = tmp_path / "source"
+    source.mkdir()
+    many = source / "many.parquet"
+    pq.write_table(pa.table({"instrument_id": [f"KRX:{i:06d}" for i in range(5)]}), many, row_group_size=2)
+    published = publish_dataset(
+        layer_root=tmp_path / "silver",
+        identity=_identity(kind="daily_market", layer=DatasetLayer.SILVER),
+        partitions={
+            "session=2024-01-02/empty.parquet": _frame().clear(),
+            "session=2024-01-03/one.parquet": _frame(),
+            "session=2024-01-04/many.parquet": many,
+        },
+    )
+
+    assert verify_dataset(published.path, known_ids=lambda _dataset_id: True).passed
+    for partition in load_manifest(published.path).partitions:
+        footer_rows = pq.read_metadata(published.path / partition.path).num_rows
+        polars_rows = pl.scan_parquet(published.path / partition.path).select(pl.len()).collect().item()
+        assert footer_rows == polars_rows == partition.rows
+
+
+def test_truncated_footer_is_unreadable(tmp_path: Path) -> None:
+    import hashlib
+
+    published = publish_dataset(
+        layer_root=tmp_path / "silver",
+        identity=_identity(kind="daily_market", layer=DatasetLayer.SILVER),
+        partitions={"session=2024-01-02/part.parquet": _frame(), "other.parquet": _frame(2)},
+    )
+    partition = published.path / "session=2024-01-02/part.parquet"
+    partition.write_bytes(partition.read_bytes()[:-8])
+    raw = _valid_manifest(published)
+    (entry,) = (p for p in raw["partitions"] if p["path"] == "session=2024-01-02/part.parquet")
+    entry["sha256"] = hashlib.sha256(partition.read_bytes()).hexdigest()
+    _write_raw_manifest(published, raw)
+
+    result = verify_dataset(published.path, known_ids=lambda _dataset_id: True)
+    assert result.failures == ("unreadable dataset partition: session=2024-01-02/part.parquet",)
+
+
+def test_int128_partition_falls_back_to_polars_count(tmp_path: Path, monkeypatch) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import src.data.datasets as dataset_module
+
+    published = publish_dataset(
+        layer_root=tmp_path / "silver",
+        identity=_identity(kind="daily_market", layer=DatasetLayer.SILVER),
+        partitions={"part.parquet": _frame()},
+    )
+
+    def _unsupported(_path, *args, **kwargs):
+        raise pa.ArrowNotImplementedError("Integers with more than 64 bits not implemented")
+
+    monkeypatch.setattr(pq, "read_metadata", _unsupported)
+    assert dataset_module._partition_row_count(published.path / "part.parquet") == 1
+    assert verify_dataset(published.path, known_ids=lambda _dataset_id: True).passed
+
+
+def test_duplicate_column_partition_is_unreadable_as_before(tmp_path: Path) -> None:
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    published = publish_dataset(
+        layer_root=tmp_path / "silver",
+        identity=_identity(kind="daily_market", layer=DatasetLayer.SILVER),
+        partitions={"part.parquet": _frame()},
+    )
+    partition = published.path / "part.parquet"
+    pq.write_table(pa.table([pa.array([1]), pa.array([2])], names=["a", "a"]), partition)
+    raw = _valid_manifest(published)
+    raw["partitions"][0]["sha256"] = hashlib.sha256(partition.read_bytes()).hexdigest()
+    _write_raw_manifest(published, raw)
+
+    result = verify_dataset(published.path, known_ids=lambda _dataset_id: True)
+    assert result.failures == ("unreadable dataset partition: part.parquet",)
+
+
+def test_glob_named_partition_gets_the_polars_verdict(tmp_path: Path) -> None:
+    published = publish_dataset(
+        layer_root=tmp_path / "silver",
+        identity=_identity(kind="daily_market", layer=DatasetLayer.SILVER),
+        partitions={"part*.parquet": _frame(), "part2.parquet": _frame(2)},
+    )
+    glob_path = published.path / "part*.parquet"
+    polars_rows = int(pl.scan_parquet(glob_path).select(pl.len()).collect().item())
+
+    result = verify_dataset(published.path, known_ids=lambda _dataset_id: True)
+    assert polars_rows == 2
+    assert result.failures == (f"dataset partition row mismatch: part*.parquet expected=1 actual={polars_rows}",)

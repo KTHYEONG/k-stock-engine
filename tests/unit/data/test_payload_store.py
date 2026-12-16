@@ -689,15 +689,15 @@ def test_warm_payload_read_resolves_candidate_once(tmp_path: Path, monkeypatch: 
     path = _loose(root, "daily_market", "payload.json", b"body" * 200)
     pack_loose(root, kinds=["daily_market"], offsite_paths=None, remove=True)
     assert read_payload(path) == b"body" * 200
-    calls: list[Path] = []
-    real_resolve = Path.resolve
+    calls: list[object] = []
+    real_realpath = os.path.realpath
 
-    def _counted(self: Path, strict: bool = False) -> Path:
-        calls.append(self)
-        return real_resolve(self, strict=strict)
+    def _counted(filename, *args, **kwargs):
+        calls.append(filename)
+        return real_realpath(filename, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "resolve", _counted)
+        patch.setattr(os.path, "realpath", _counted)
         assert read_payload(path) == b"body" * 200
     assert calls == [path]
 
@@ -821,3 +821,138 @@ def test_rotation_carries_across_files_with_cached_pack(
     assert all(item.stat().st_size <= 512 for item in packs)
     for name, body in bodies:
         assert read_payload(paths[name]) == body
+
+
+def _reference_read(path: Path) -> bytes:
+    """Pre-optimization read_payload algorithm: pathlib resolve, relative_to, and Path-based packs check."""
+    from src.data.payload_store import _bronze_root_for, _read_packed
+
+    candidate = Path(path)
+    bronze_root = _bronze_root_for(candidate)
+    try:
+        resolved = candidate.resolve()
+        rel_path = resolved.relative_to(bronze_root).as_posix()
+    except (OSError, ValueError) as exc:
+        raise PayloadMissingError(f"Bronze file is outside its Bronze root: {path}") from exc
+    try:
+        loose = candidate.read_bytes()
+    except FileNotFoundError:
+        loose = None
+    except OSError as exc:
+        raise PayloadMissingError(f"Bronze payload is unreadable: {path}") from exc
+    if loose is not None:
+        return loose
+    return _read_packed(bronze_root, rel_path)
+
+
+def _outcome(read, path: Path) -> tuple:
+    try:
+        return ("ok", read(path))
+    except Exception as exc:
+        return ("err", type(exc), str(exc))
+
+
+def test_read_payload_matches_reference_matrix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _bronze(tmp_path)
+    packed = _loose(root, "daily_market", "packed.json", b"packed" * 50)
+    both = _loose(root, "daily_market", "both.json", b"both" * 50)
+    pack_loose(root, kinds=["daily_market"], offsite_paths=None, remove=True)
+    both.parent.mkdir(parents=True, exist_ok=True)
+    both.write_bytes(b"both-loose")
+    loose = _loose(root, "dart", "loose.json", b"loose" * 50)
+    (root / "dart" / "dir").mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(b"outside")
+    os.symlink(outside, root / "dart" / "escape.json")
+    os.symlink(loose, root / "dart" / "inside.json")
+    sibling_file = tmp_path / "bronze-x" / "dart" / "s.json"
+    sibling_file.parent.mkdir(parents=True)
+    sibling_file.write_bytes(b"sibling")
+    os.symlink(sibling_file, root / "dart" / "sibling-link.json")
+    link_root = tmp_path / "link-root"
+    os.symlink(root, link_root)
+    monkeypatch.chdir(root)
+    loose_rel = loose.relative_to(root)
+    cases = [
+        packed,
+        both,
+        loose,
+        root / "daily_market" / "missing.json",
+        root / "dart" / "nope.json",
+        link_root / loose_rel,
+        link_root / "daily_market" / packed.parent.name / "packed.json",
+        loose.parent / "x" / ".." / "loose.json",
+        root / "dart" / ".." / ".." / "outside.json",
+        root / "dart" / "inside.json",
+        root / "dart" / "escape.json",
+        root / "dart" / "sibling-link.json",
+        root / "dart" / "dir",
+        root,
+        loose_rel,
+        Path("daily_market") / packed.parent.name / "packed.json",
+    ]
+    for case in cases:
+        release_payload_readers()
+        expected = _outcome(_reference_read, case)
+        release_payload_readers()
+        assert _outcome(read_payload, case) == expected, case
+
+    loose_bytes = ("ok", b"loose" * 50)
+    for case in (link_root / loose_rel, loose_rel, root / "dart" / "inside.json"):
+        assert _outcome(read_payload, case) == loose_bytes, case
+    rejected = _outcome(read_payload, root / "dart" / "sibling-link.json")
+    assert rejected[:2] == ("err", PayloadMissingError)
+    assert rejected[2] == f"Bronze file is outside its Bronze root: {root / 'dart' / 'sibling-link.json'}"
+
+
+def test_pack_member_outside_packs_dir_is_rejected_on_warm_cache(tmp_path: Path) -> None:
+    import sqlite3
+
+    import src.data.payload_store as store
+
+    root = _bronze(tmp_path)
+    path = _loose(root, "daily_market", "p.json", b"x" * 40)
+    pack_loose(root, kinds=["daily_market"], offsite_paths=None, remove=True)
+    assert read_payload(path) == b"x" * 40
+    assert store._layout_cache()
+    (root / "daily_market" / "decoy.bin").write_bytes(b"decoy")
+    with sqlite3.connect(root / PACK_DIR_NAME / "index.sqlite3") as connection:
+        connection.execute(
+            "UPDATE members SET pack = ? WHERE rel_path = ?",
+            ("daily_market/decoy.bin", path.relative_to(root).as_posix()),
+        )
+
+    with pytest.raises(PayloadMissingError, match="invalid Bronze pack member"):
+        read_payload(path)
+
+
+def test_symlink_loop_still_raises_runtime_error(tmp_path: Path) -> None:
+    root = _bronze(tmp_path)
+    first = root / "dart" / "a.json"
+    second = root / "dart" / "b.json"
+    first.parent.mkdir(parents=True)
+    os.symlink(second, first)
+    os.symlink(first, second)
+
+    with pytest.raises(RuntimeError) as expected:
+        first.resolve()
+    with pytest.raises(RuntimeError) as actual:
+        read_payload(first)
+    assert str(actual.value) == str(expected.value)
+
+
+def test_release_clears_new_memos(tmp_path: Path) -> None:
+    import src.data.payload_store as store
+
+    root = _bronze(tmp_path)
+    path = _loose(root, "daily_market", "p.json", b"x" * 10)
+    pack_loose(root, kinds=["daily_market"], offsite_paths=None, remove=True)
+    assert read_payload(path) == b"x" * 10
+    assert store._layout_cache()
+    assert store._pack_path_cache()
+
+    release_payload_readers()
+
+    assert store._layout_cache() == {}
+    assert store._pack_path_cache() == {}
+    assert store._root_cache() == {}

@@ -1,6 +1,7 @@
 """Read-through packed store for content-addressed Bronze payloads."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -38,6 +39,14 @@ def _pack_path_cache() -> dict[tuple[str, str], Path]:
     if cache is None:
         cache = {}
         _thread_state.pack_cache = cache
+    return cache
+
+
+def _layout_cache() -> dict[str, tuple[Path, str, Path]]:
+    cache = getattr(_thread_state, "layout_cache", None)
+    if cache is None:
+        cache = {}
+        _thread_state.layout_cache = cache
     return cache
 
 
@@ -90,10 +99,25 @@ def release_payload_readers() -> None:
     pack_cache = getattr(_thread_state, "pack_cache", None)
     if pack_cache is not None:
         pack_cache.clear()
+    layout_cache = getattr(_thread_state, "layout_cache", None)
+    if layout_cache is not None:
+        layout_cache.clear()
 
 
 def _index_path(bronze_root: Path) -> Path:
     return Path(bronze_root) / PACK_DIR_NAME / _INDEX_NAME
+
+
+def _root_layout(bronze_root: Path) -> tuple[Path, str, Path]:
+    """Index path, its string key, and packs directory of a Bronze root; memoized until release_payload_readers."""
+    root_key = str(bronze_root)
+    cache = _layout_cache()
+    layout = cache.get(root_key)
+    if layout is None:
+        index_path = _index_path(bronze_root)
+        layout = (index_path, str(index_path), Path(bronze_root) / PACK_DIR_NAME)
+        cache[root_key] = layout
+    return layout
 
 
 def _connect_index(db_path: Path) -> sqlite3.Connection:
@@ -118,14 +142,13 @@ def _rel_posix(bronze_root: Path, path: Path) -> str:
 
 
 def _lookup(bronze_root: Path, rel_path: str) -> tuple[str, int, int, int] | None:
-    db_path = _index_path(bronze_root)
+    db_path, db_key, _ = _root_layout(bronze_root)
     try:
         file_stat = db_path.stat()
     except OSError:
         return None
     if not stat.S_ISREG(file_stat.st_mode):
         return None
-    db_key = str(db_path)
     readers = _reader_cache()
     cached = readers.get(db_key)
     if cached is not None:
@@ -159,13 +182,33 @@ def _lookup(bronze_root: Path, rel_path: str) -> tuple[str, int, int, int] | Non
         return None
 
 
+def _resolved_str(candidate: Path) -> str:
+    """Fully resolved path string; loops raise RuntimeError as Path.resolve() does on Python 3.11."""
+    resolved = os.path.realpath(candidate)
+    try:
+        os.stat(resolved)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(f"Symlink loop from {exc.filename!r}") from None
+    return resolved
+
+
+def _posix_relative(resolved: str, root: str) -> str:
+    """Component-safe relative path of ``resolved`` under ``root``; raises ValueError outside the root."""
+    if resolved == root:
+        return "."
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    if not resolved.startswith(prefix):
+        raise ValueError(f"{resolved} is outside {root}")
+    return resolved[len(prefix) :]
+
+
 def read_payload(path: Path) -> bytes:
     """Bytes of a Bronze file under a scope's bronze root, from the loose file or its pack; raises PayloadMissingError."""
     candidate = Path(path)
     bronze_root = _bronze_root_for(candidate)
     try:
-        resolved = candidate.resolve()
-        rel_path = resolved.relative_to(bronze_root).as_posix()
+        rel_path = _posix_relative(_resolved_str(candidate), str(bronze_root))
     except (OSError, ValueError) as exc:
         raise PayloadMissingError(f"Bronze file is outside its Bronze root: {path}") from exc
     try:
@@ -190,7 +233,8 @@ def _read_packed(bronze_root: Path, rel_path: str) -> bytes:
     if pack_path is None:
         pack_path = (bronze_root / pack_rel).resolve()
         pack_cache[pack_key] = pack_path
-    if not pack_path.is_relative_to(bronze_root / PACK_DIR_NAME) or min(offset, length, raw_size) < 0:
+    _, _, packs_dir = _root_layout(bronze_root)
+    if not pack_path.is_relative_to(packs_dir) or min(offset, length, raw_size) < 0:
         raise PayloadMissingError(f"invalid Bronze pack member: {rel_path}")
     try:
         with pack_path.open("rb") as handle:
