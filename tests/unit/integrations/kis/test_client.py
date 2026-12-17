@@ -875,3 +875,25 @@ def test_post_token_error_code_absent_for_non_json_or_non_object_body(tmp_path, 
         "[SYS] stage=kis_token status=failed http=500 error_code=-",
     ]
 
+
+
+def test_session_full_reply_is_retryable_only_when_configured(tmp_path) -> None:
+    import pytest
+
+    from src.config.providers import load_provider_policy
+    from src.config.runtime import load_runtime_config
+    from src.integrations.errors import ProviderRetryableError, ProviderTerminalError
+    from src.integrations.kis.client import KisClient, KisCredentials
+
+    reply = {"rt_cd": "9", "msg1": "SESSION FULL"}
+    creds = KisCredentials(app_key="k", app_secret="s", account_no="1", account_product_code="01", env="demo")
+
+    retrying = KisClient(creds, token_cache_dir=tmp_path, policy=_policy(retryable_msg_codes=("SESSION FULL",)))
+    with pytest.raises(ProviderRetryableError):
+        retrying._classify_business(reply, endpoint="inquire-price")
+
+    terminal = KisClient(creds, token_cache_dir=tmp_path, policy=_policy())
+    with pytest.raises(ProviderTerminalError):
+        terminal._classify_business(reply, endpoint="inquire-price")
+
+    assert "SESSION FULL" in load_provider_policy(load_runtime_config()).kis.retryable_msg_codes

@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from src.core.time import KRX_TZ
+from src.integrations.errors import ProviderRetryableError, ProviderTerminalError
 from src.execution.auction_capture import (
     OPEN_CONFIRM_UNTIL_S,
     OPEN_SNAPSHOT_OFFSETS_MIN,
@@ -723,13 +724,38 @@ def test_open_attempt_limit_is_per_symbol() -> None:
             count = self.calls.count(("open", symbol))
             if symbol == "slow" and count <= 4:
                 return {"stck_oprc": "0"}
+            if symbol == "flaky" and count <= 8:
+                raise ProviderRetryableError("try later", provider="KIS")
+            if symbol == "flaky":
+                return {"stck_oprc": "10000"}
+            if symbol == "bad":
+                raise ProviderTerminalError("rejected", provider="KIS")
             raise ConnectionError("secret-value")
 
     client = _MixedClient()
-    result = _capture(client, ["slow", "bad"], day, clock)
+    result = _capture(client, ["slow", "bad", "flaky"], day, clock)
     assert client.calls.count(("open", "slow")) == 6
     assert client.calls.count(("open", "bad")) == 6
-    assert result.failed == {"slow": "ConnectionError", "bad": "ConnectionError"}
+    assert client.calls.count(("open", "flaky")) == 9
+    assert "flaky" not in result.failed
+    assert {row.symbol for row in result.rows if row.kind == "open"} == {"flaky"}
+    assert result.failed == {"slow": "ConnectionError", "bad": "ProviderTerminalError"}
+
+
+def test_persistent_retryable_open_failure_stops_at_slow_budget() -> None:
+    day = date(2026, 10, 5)
+    clock = _Clock(_open_at(day) - timedelta(minutes=25))
+
+    class _AlwaysTry(_StubClient):
+        def inquire_price(self, symbol: str) -> Any:
+            self.calls.append(("open", symbol))
+            raise ProviderRetryableError("SESSION FULL", provider="KIS")
+
+    client = _AlwaysTry()
+    result = _capture(client, ["flaky"], day, clock)
+    assert _OPEN_CONFIRM_MAX_ATTEMPTS < client.calls.count(("open", "flaky")) <= _OPEN_SLOW_MAX_ATTEMPTS
+    assert clock.current >= _open_at(day) + timedelta(seconds=OPEN_CONFIRM_UNTIL_S)
+    assert result.failed == {"flaky": "ProviderRetryableError"}
 
 
 def test_mapping_payloads_and_serialization_failures_are_isolated() -> None:

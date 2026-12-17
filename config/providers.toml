@@ -46,7 +46,8 @@ min_interval_seconds = 1.0
 # KisClient retry=2, i.e. three attempts total.
 max_attempts = 3
 # KIS business-level "try later" message codes (msg1 prefix match); anything else is terminal.
-retryable_msg_codes = []
+# "SESSION FULL" was the 2026-12-17 open-auction capacity reply (kse 09:01 run), transient by nature.
+retryable_msg_codes = ["SESSION FULL"]
 # Shared-pool data slot (or-vps KIS_DATA_<n> keys); unset disables pool admission.
 pool_slot = 5
 admission_class = "bulk"

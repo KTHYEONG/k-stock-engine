@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from src.core.time import OPEN_SNAPSHOT_OFFSETS_MIN
+from src.integrations.errors import ProviderRetryableError
 
 _LOG = logging.getLogger(__name__)
 
@@ -152,8 +153,8 @@ def _positive_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
-def _open_pollable(attempts: int, not_open: bool) -> bool:
-    return attempts < _OPEN_CONFIRM_MAX_ATTEMPTS or (not_open and attempts < _OPEN_SLOW_MAX_ATTEMPTS)
+def _open_pollable(attempts: int, slow_ok: bool) -> bool:
+    return attempts < _OPEN_CONFIRM_MAX_ATTEMPTS or (slow_ok and attempts < _OPEN_SLOW_MAX_ATTEMPTS)
 
 
 def _log_symbol_failure(phase: str, symbol: str, exc: Exception, seen: set[tuple[str, str]]) -> None:
@@ -249,10 +250,11 @@ def capture_open_auction(
         sleep(wait)
     attempts = dict.fromkeys(names, 0)
     not_open = dict.fromkeys(names, False)
+    transient = dict.fromkeys(names, False)
     first_open_failure: dict[str, str] = {}
     unresolved = list(names)
     while unresolved:
-        active = [symbol for symbol in unresolved if _open_pollable(attempts[symbol], not_open[symbol])]
+        active = [symbol for symbol in unresolved if _open_pollable(attempts[symbol], not_open[symbol] or transient[symbol])]
         if not active or now() >= deadline:
             break
         for symbol in active:
@@ -260,6 +262,7 @@ def capture_open_auction(
                 break
             attempts[symbol] += 1
             not_open[symbol] = False
+            transient[symbol] = False
             try:
                 output = client.inquire_price(symbol)
                 if not isinstance(output, Mapping):
@@ -280,10 +283,11 @@ def capture_open_auction(
             except Exception as exc:
                 _log_symbol_failure("open", symbol, exc, seen_failures)
                 first_open_failure.setdefault(symbol, type(exc).__name__)
+                transient[symbol] = isinstance(exc, ProviderRetryableError)
                 continue
             unresolved.remove(symbol)
             rows.append(row)
-        still = [symbol for symbol in unresolved if _open_pollable(attempts[symbol], not_open[symbol])]
+        still = [symbol for symbol in unresolved if _open_pollable(attempts[symbol], not_open[symbol] or transient[symbol])]
         if not still or now() >= deadline:
             break
         if any(attempts[symbol] < _OPEN_CONFIRM_MAX_ATTEMPTS for symbol in still):
