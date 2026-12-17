@@ -175,6 +175,7 @@ def _run_auction_open(args: argparse.Namespace) -> _AuctionMetrics:
         return _empty_auction_result()
     from src.config.providers import load_provider_policy
     from src.config.runtime import load_runtime_config
+    from src.integrations.errors import ProviderRetryableError
     from src.integrations.kis import build_pool_client
     from src.integrations.kis.admission import AdmissionClass
 
@@ -194,6 +195,7 @@ def _run_auction_open(args: argparse.Namespace) -> _AuctionMetrics:
         sleep=time.sleep,
         policy=capture_policy,
         on_batch=persist.on_batch,
+        is_transient=lambda exc: isinstance(exc, ProviderRetryableError),
     )
     persist.finalize(result.rows)
     opened = {row.symbol for row in result.rows if row.kind == "open"}

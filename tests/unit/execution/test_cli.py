@@ -127,6 +127,11 @@ def test_auction_open_live_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         from src.execution.auction_capture import AuctionCapturePolicy
 
         assert isinstance(kwargs.get("policy"), AuctionCapturePolicy)
+        from src.integrations.errors import ProviderRetryableError, ProviderTerminalError
+
+        is_transient = kwargs["is_transient"]
+        assert is_transient(ProviderRetryableError("SESSION FULL", provider="KIS"))  # type: ignore[operator]
+        assert not is_transient(ProviderTerminalError("rejected", provider="KIS"))  # type: ignore[operator]
         result = CaptureResult(rows=rows, failed={}, slots_expected=1, slots_captured=1)
         if on_batch is not None:
             assert callable(on_batch)

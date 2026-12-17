@@ -33,6 +33,10 @@ from src.execution.auction_capture import (
 _POLICY = AuctionCapturePolicy(call_estimate_s=1.0, slot_margin_s=0.0)
 
 
+def _KIS_TRANSIENT(exc: Exception) -> bool:
+    return isinstance(exc, ProviderRetryableError)
+
+
 def _capture(client: Any, symbols: list[str], day: date, clock: Any, **kwargs: Any) -> Any:
     params: dict[str, Any] = {
         "session": day, "open_at": _open_at(day), "now": clock.now, "sleep": clock.sleep,
@@ -733,7 +737,7 @@ def test_open_attempt_limit_is_per_symbol() -> None:
             raise ConnectionError("secret-value")
 
     client = _MixedClient()
-    result = _capture(client, ["slow", "bad", "flaky"], day, clock)
+    result = _capture(client, ["slow", "bad", "flaky"], day, clock, is_transient=_KIS_TRANSIENT)
     assert client.calls.count(("open", "slow")) == 6
     assert client.calls.count(("open", "bad")) == 6
     assert client.calls.count(("open", "flaky")) == 9
@@ -752,7 +756,7 @@ def test_persistent_retryable_open_failure_stops_at_slow_budget() -> None:
             raise ProviderRetryableError("SESSION FULL", provider="KIS")
 
     client = _AlwaysTry()
-    result = _capture(client, ["flaky"], day, clock)
+    result = _capture(client, ["flaky"], day, clock, is_transient=_KIS_TRANSIENT)
     assert _OPEN_CONFIRM_MAX_ATTEMPTS < client.calls.count(("open", "flaky")) <= _OPEN_SLOW_MAX_ATTEMPTS
     assert clock.current >= _open_at(day) + timedelta(seconds=OPEN_CONFIRM_UNTIL_S)
     assert result.failed == {"flaky": "ProviderRetryableError"}

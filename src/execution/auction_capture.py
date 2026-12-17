@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any, Final
 
 from src.core.time import OPEN_SNAPSHOT_OFFSETS_MIN
-from src.integrations.errors import ProviderRetryableError
 
 _LOG = logging.getLogger(__name__)
 
@@ -178,8 +177,12 @@ def capture_open_auction(
     sleep: Callable[[float], None],
     policy: AuctionCapturePolicy,
     on_batch: Callable[[CaptureBatch], None] | None = None,
+    is_transient: Callable[[Exception], bool] = lambda _exc: False,
 ) -> CaptureResult:
-    """Capture expected-price slots then the open print; emits one batch per finished slot and one for the open phase."""
+    """Capture expected-price slots then the open print; emits one batch per finished slot and one for the open phase.
+
+    ``is_transient`` marks open-print failures that keep slow polling until the deadline instead of the fast-attempt cap.
+    """
     names = tuple(str(name) for name in symbols)
     if not names:
         return CaptureResult(rows=(), failed={}, slots_expected=0, slots_captured=0)
@@ -283,7 +286,7 @@ def capture_open_auction(
             except Exception as exc:
                 _log_symbol_failure("open", symbol, exc, seen_failures)
                 first_open_failure.setdefault(symbol, type(exc).__name__)
-                transient[symbol] = isinstance(exc, ProviderRetryableError)
+                transient[symbol] = is_transient(exc)
                 continue
             unresolved.remove(symbol)
             rows.append(row)
