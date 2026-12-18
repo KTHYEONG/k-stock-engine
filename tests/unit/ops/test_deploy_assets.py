@@ -20,7 +20,6 @@ REPO = Path(__file__).resolve().parents[3]
 SYSTEMD = REPO / "deploy" / "systemd"
 WRAPPER = REPO / "deploy" / "kse-run"
 INSTALLER = REPO / "deploy" / "install_systemd.sh"
-AWAITER = REPO / "deploy" / "kse-await-decision"
 HEAVY_IO_SCRIPT = REPO / "deploy" / "kse-heavy-io"
 HEAVY_IO = "%h/.local/lib/kse/kse-heavy-io "
 BACKUP_DRIVE_FLOCK = "/usr/bin/flock -E 75 -w 7200 %t/quant-gdrive.lock "
@@ -420,6 +419,8 @@ def test_installer_atomically_installs_wrapper_and_discovers_timers(tmp_path: Pa
     target_dir.mkdir(parents=True)
     target = target_dir / "kse-run"
     target.write_text("old wrapper", encoding="utf-8")
+    stale_awaiter = target_dir / "kse-await-decision"
+    stale_awaiter.write_text("stale host gate", encoding="utf-8")
     dropins = home / ".config/systemd/user/kse-backup.service.d"
     dropins.mkdir(parents=True)
     (dropins / "90-lake-backup-memory.conf").write_text("[Service]\nExecStart=\n", encoding="utf-8")
@@ -452,10 +453,11 @@ def test_installer_atomically_installs_wrapper_and_discovers_timers(tmp_path: Pa
         assert os.fstat(old.fileno()).st_ino != target.stat().st_ino
     assert target.read_bytes() == WRAPPER.read_bytes()
     assert stat.S_IMODE(target.stat().st_mode) == 0o755
-    for helper in (AWAITER, HEAVY_IO_SCRIPT):
+    for helper in (HEAVY_IO_SCRIPT,):
         installed = target_dir / helper.name
         assert installed.read_bytes() == helper.read_bytes()
         assert stat.S_IMODE(installed.stat().st_mode) == 0o755
+    assert not stale_awaiter.exists()
     assert stat.S_IMODE(target_dir.stat().st_mode) == 0o700
     assert (home / ".cache/kis/.host-admission").is_file()
     assert stat.S_IMODE((home / "quant-secrets/kse-alert.env").stat().st_mode) == 0o600
@@ -517,23 +519,14 @@ def test_morning_deferral_pages_once_without_late_seal() -> None:
     assert "ExecStopPost=-/bin/sh" not in late
 
 
-def test_auction_open_waits_for_sealed_decision_on_host() -> None:
+def test_auction_open_has_no_exec_condition() -> None:
     text = (SYSTEMD / "kse-auction-open.service").read_text(encoding="utf-8")
-    conditions = [line for line in text.splitlines() if line.startswith("ExecCondition=")]
-    assert conditions == [
-        "ExecCondition=/bin/sh -c 'f=%h/.local/lib/kse/kse-await-decision; [ -f \"$$f\" ] || exit 0; "
-        "exec /usr/bin/python3 \"$$f\" --chain %h/k-stock-engine/data/state/kr_swing_2019_v1/decisions/chain.jsonl "
-        "--until 08:59'"
+    assert not [line for line in text.splitlines() if line.startswith("ExecCondition=")]
+    assert [line for line in text.splitlines() if line.startswith("ExecStart=")] == [
+        "ExecStart=%h/.local/lib/kse/kse-run auction-open"
     ]
     tail = _normalize(_unit_effective("kse-auction-open.service"))["tail"]
     assert "/app/data/state/kr_swing_2019_v1/decisions" in tail
-    tree = ast.parse(AWAITER.read_text(encoding="utf-8"))
-    roots = {
-        (node.module or "").split(".")[0] if isinstance(node, ast.ImportFrom) else alias.name.split(".")[0]
-        for node in ast.walk(tree) if isinstance(node, ast.Import | ast.ImportFrom)
-        for alias in node.names
-    }
-    assert roots <= set(sys.stdlib_module_names) | {"__future__"}
 
 
 def test_heavy_io_wraps_only_backup_units_with_room_for_the_wait() -> None:
