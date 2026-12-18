@@ -199,7 +199,7 @@ def _lag_stubs(
     )
     monkeypatch.setattr(jobs, "_data_session_present", lambda root, session: bronze)
 
-    def _poll(root: Path, session: date, decision_time: datetime) -> bool:
+    def _poll(root: Path, session: date, decision_time: datetime, **_kwargs: object) -> bool:
         polls.append(session)
         if isinstance(poll, BaseException):
             raise poll
@@ -345,7 +345,7 @@ def test_cascade_regression_2026_12_03(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(jobs, "_data_session_present", lambda root, session: present["krx_0202"])
     order: list[str] = []
 
-    def _poll(root: Path, session: date, decision_time: datetime) -> bool:
+    def _poll(root: Path, session: date, decision_time: datetime, **_kwargs: object) -> bool:
         order.append("poll")
         present["krx_0202"] = True
         return True
@@ -2595,7 +2595,7 @@ def test_wait_does_not_retry_clock_or_sleep_errors(
     def sleep(seconds: float) -> None:
         raise RuntimeError("sleep failed")
 
-    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a: polls.append("poll") or False)
+    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: polls.append("poll") or False)
     with pytest.raises(RuntimeError, match=f"{source} failed"):
         jobs._wait_for_krx(
             tmp_path, DAY, now=now, sleep=sleep,
@@ -4348,3 +4348,94 @@ def test_morning_late_broker_check_error_keeps_no_decision(tmp_path: Path, monke
     assert (record["outcome"], record["reason"]) == ("NO_DECISION", "krx_absent_late")
     assert record["metrics"]["broker_seal_refused"] == "check_error:OSError"
 
+
+def _failing_poll_step(unit_failures: int) -> object:
+    from src.data.pipeline_graph import CollectionStepReport
+
+    return CollectionStepReport(
+        job="krx_daily_market", status="complete", done=0, pending_left=1, requests_used=0,
+        unit_failures=unit_failures,
+        failure_types=(("ProviderRetryableError<ReadTimeout", unit_failures),),
+        last_error="ProviderRetryableError<ReadTimeout: KRX transport failed",
+    )
+
+
+def test_krx_absent_with_unit_failures_is_diagnosable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops.jobs import morning
+
+    _morning_stubs(monkeypatch, [], datetime(2026, 10, 8, 8, 53, tzinfo=KRX_TZ))
+
+    def _poll(root: Path, session: date, decision_time: datetime, *, failures: list | None = None) -> bool:
+        assert failures is not None
+        failures.append(_failing_poll_step(5))
+        return False
+
+    monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
+    clock = _Clock(datetime(2026, 10, 8, 8, 53, tzinfo=KRX_TZ))
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
+    event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
+    assert (event["outcome"], event["reason"]) == ("NO_DECISION", "krx_absent_at_deadline")
+    metrics = event["metrics"]
+    assert metrics["polls"] == 3
+    assert metrics["poll_errors"] == 0
+    assert metrics["unit_failures"] == 15
+    assert metrics["unit_failure_types"] == {"ProviderRetryableError<ReadTimeout": 15}
+    assert metrics["last_unit_error"].startswith("ProviderRetryableError<ReadTimeout: ")
+
+
+def test_krx_absent_without_failures_keeps_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops.jobs import morning
+
+    _morning_stubs(monkeypatch, [], datetime(2026, 10, 8, 8, 53, tzinfo=KRX_TZ))
+    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
+    clock = _Clock(datetime(2026, 10, 8, 8, 53, tzinfo=KRX_TZ))
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
+    event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
+    metrics = event["metrics"]
+    assert metrics["unit_failures"] == 0
+    assert metrics["unit_failure_types"] == {}
+    assert metrics["last_unit_error"] is None
+
+
+def test_morning_late_absent_carries_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops.jobs import morning_late
+
+    _late_stubs(monkeypatch, None)
+
+    def _poll(root: Path, session: date, decision_time: datetime, *, failures: list | None = None) -> bool:
+        assert failures is not None
+        failures.append(_failing_poll_step(1))
+        return False
+
+    monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
+    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    assert morning_late(tmp_path, today=DAY, now=lambda: now) == jobs.DEFERRED_EXIT
+    event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
+    assert (event["outcome"], event["reason"]) == ("NO_DECISION", "krx_absent_late")
+    metrics = event["metrics"]
+    assert metrics["unit_failures"] == 1
+    assert metrics["unit_failure_types"] == {"ProviderRetryableError<ReadTimeout": 1}
+    assert metrics["last_unit_error"] == "ProviderRetryableError<ReadTimeout: KRX transport failed"
+
+
+def test_poll_krx_once_collects_only_failing_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.data.pipeline_graph as graph
+    from src.data.pipeline_graph import CollectionReport, CollectionStepReport
+
+    failing = CollectionStepReport(
+        job="krx_daily_market", status="complete", done=0, pending_left=2, requests_used=0,
+        unit_failures=2, failure_types=(("ProviderRetryableError<ReadTimeout", 2),),
+        last_error="ProviderRetryableError<ReadTimeout: KRX transport failed",
+    )
+    clean = CollectionStepReport(job="krx_cash_series", status="complete", done=1, pending_left=0, requests_used=0)
+    monkeypatch.setattr(
+        graph, "run_collection_jobs", lambda *a, **k: CollectionReport(steps=(failing, clean)),
+    )
+    monkeypatch.setattr(
+        graph, "_default_collection_steps",
+        lambda: (("krx_daily_market", lambda: None), ("krx_cash_series", lambda: None)),
+    )
+    monkeypatch.setattr(jobs, "_data_session_present", lambda root, session: True)
+    failures: list[CollectionStepReport] = []
+    assert jobs._poll_krx_once(tmp_path, DAY, _morning_now(), failures=failures) is True
+    assert failures == [failing]

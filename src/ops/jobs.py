@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
     from src.data.broker_grant import BrokerGrant
     from src.data.broker_seal_eligibility import BrokerSealPolicy
+    from src.data.pipeline_graph import CollectionStepReport
     from src.data.receipt_catalog import ReceiptCatalog, ReceiptIndexEntry
     from src.data.runtime import DataRuntime
     from src.ops.alert_policy import IncidentKind
@@ -408,7 +410,9 @@ def _catchup_unresolved(catchup: Mapping[str, object]) -> str | None:
     return f"catchup_unresolved:{catchup.get('catchup_build_error', 'unknown')}"
 
 
-def _poll_krx_once(data_root: Path, session: date, decision_time: datetime) -> bool:
+def _poll_krx_once(
+    data_root: Path, session: date, decision_time: datetime, *, failures: list[CollectionStepReport] | None = None,
+) -> bool:
     from dataclasses import replace
 
     from src.data.pipeline_graph import _default_collection_steps, build_refresh_context, run_collection_jobs
@@ -417,8 +421,29 @@ def _poll_krx_once(data_root: Path, session: date, decision_time: datetime) -> b
     ctx = build_refresh_context(resolve_data_runtime(data_root=Path(data_root)), decision_time=_aware(decision_time))
     ctx = replace(ctx, retry_krx_session=session)
     steps = tuple(step for step in _default_collection_steps() if step[0] in KRX_COLLECT_STEPS)
-    run_collection_jobs(ctx, dry_run=False, emit=lambda payload: None, steps=steps)
+    report = run_collection_jobs(ctx, dry_run=False, emit=lambda payload: None, steps=steps)
+    if failures is not None:
+        failures.extend(step for step in report.steps if step.unit_failures > 0 or step.last_error is not None)
     return _data_session_present(Path(data_root), session)
+
+
+def _unit_failure_summary(steps: Sequence[CollectionStepReport]) -> tuple[Counter[str], str | None]:
+    """Signature counts and the latest unit error across one poll's failing steps."""
+    counts: Counter[str] = Counter()
+    last_error: str | None = None
+    for step in steps:
+        counts.update(dict(step.failure_types))
+        if step.last_error is not None:
+            last_error = step.last_error
+    return counts, last_error
+
+
+def _unit_failure_metrics(counts: Mapping[str, int], last_error: str | None) -> dict[str, object]:
+    return {
+        "unit_failures": sum(counts.values()),
+        "unit_failure_types": dict(sorted(counts.items())),
+        "last_unit_error": last_error,
+    }
 
 
 def _collect_kis_master(data_root: Path, *, now: datetime) -> dict[str, object]:
@@ -445,6 +470,9 @@ class KrxWait:
     poll_errors: int
     last_error: str | None
     last_poll_raised: bool
+    unit_failures: int = 0
+    unit_failure_types: tuple[tuple[str, int], ...] = ()
+    last_unit_error: str | None = None
 
 
 def _wait_for_krx(
@@ -455,12 +483,22 @@ def _wait_for_krx(
     poll_errors = 0
     last_error: str | None = None
     last_poll_raised = False
+    failure_counts: Counter[str] = Counter()
+    last_unit_error: str | None = None
+
+    def outcome(present: bool) -> KrxWait:
+        return KrxWait(
+            present, polls, poll_errors, last_error, last_poll_raised,
+            sum(failure_counts.values()), tuple(sorted(failure_counts.items())), last_unit_error,
+        )
+
     while True:
         if _aware(now()) > deadline:
-            return KrxWait(False, polls, poll_errors, last_error, last_poll_raised)
+            return outcome(False)
         decision_time = _aware(now())
+        poll_failures: list[CollectionStepReport] = []
         try:
-            present = _poll_krx_once(Path(data_root), session, decision_time)
+            present = _poll_krx_once(Path(data_root), session, decision_time, failures=poll_failures)
         except Exception as exc:
             polls += 1
             poll_errors += 1
@@ -471,10 +509,14 @@ def _wait_for_krx(
         else:
             polls += 1
             last_poll_raised = False
+            counts, latest = _unit_failure_summary(poll_failures)
+            failure_counts.update(counts)
+            if latest is not None:
+                last_unit_error = latest
             if present:
-                return KrxWait(True, polls, poll_errors, last_error, last_poll_raised)
+                return outcome(True)
         if _aware(now()) >= deadline:
-            return KrxWait(False, polls, poll_errors, last_error, last_poll_raised)
+            return outcome(False)
         sleep(min(POLL_INTERVAL_S, (deadline - _aware(now())).total_seconds()))
 
 
@@ -1476,7 +1518,10 @@ def _morning_impl(
     root: Path, *, today: date, data_session: date, now: Callable[[], datetime],
     started: float, wait: KrxWait, wait_s: float,
 ) -> int:
-    base_metrics: dict[str, object] = {"data_session": data_session.isoformat(), "wait_s": wait_s}
+    base_metrics: dict[str, object] = {
+        "data_session": data_session.isoformat(), "wait_s": wait_s,
+        **_unit_failure_metrics(dict(wait.unit_failure_types), wait.last_unit_error),
+    }
     if not wait.present:
         reason = (
             f"krx_poll_error_at_deadline:{wait.last_error}"
@@ -1596,8 +1641,9 @@ def morning_late(data_root: Path, *, today: date, now: Callable[[], datetime]) -
         except Exception:
             rerun_of = None
         poll_start = time.monotonic()
+        poll_failures: list[CollectionStepReport] = []
         try:
-            present = _poll_krx_once(root, data_session, started)
+            present = _poll_krx_once(root, data_session, started, failures=poll_failures)
         except PITDataError as exc:
             wait_s = time.monotonic() - poll_start
             _record(root, MORNING_LATE_JOB, "NO_DECISION", today, _aware(now()), reason=type(exc).__name__,
@@ -1614,6 +1660,7 @@ def morning_late(data_root: Path, *, today: date, now: Callable[[], datetime]) -
                              "node_peak_rss_mb": {}})
             return 1
         wait_s = time.monotonic() - poll_start
+        unit_metrics = _unit_failure_metrics(*_unit_failure_summary(poll_failures))
         if not present:
             check = _broker_seal_check(root, today=today, data_session=data_session, now=_aware(now()))
             if check.grant is not None:
@@ -1621,17 +1668,17 @@ def morning_late(data_root: Path, *, today: date, now: Callable[[], datetime]) -
                     root, job=MORNING_LATE_JOB, source="morning_late", today=today, data_session=data_session,
                     now=now, started=mono_start,
                     base_metrics={"data_session": data_session.isoformat(), "rerun_of": rerun_of, "late": True,
-                                  "wait_s": wait_s},
+                                  "wait_s": wait_s, **unit_metrics},
                     grant=check.grant,
                 )
             _record(root, MORNING_LATE_JOB, "NO_DECISION", today, _aware(now()), reason="krx_absent_late",
                     metrics={"data_session": data_session.isoformat(), "wait_s": wait_s, "late": True,
                              "rerun_of": rerun_of, "peak_rss_mb": _peak_rss_mb(),
-                             "node_peak_rss_mb": {}, "broker_seal_refused": check.reason})
+                             "node_peak_rss_mb": {}, "broker_seal_refused": check.reason, **unit_metrics})
             return DEFERRED_EXIT
         base_metrics: dict[str, object] = {
             "data_session": data_session.isoformat(), "rerun_of": rerun_of,
-            "late": True, "wait_s": wait_s,
+            "late": True, "wait_s": wait_s, **unit_metrics,
         }
         result = _run_seal_phases(root, today=today, data_session=data_session, now=now,
                                   base_metrics=base_metrics)

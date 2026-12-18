@@ -6,11 +6,13 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
+from requests.exceptions import ReadTimeout
 
 NOW = datetime(2026, 9, 24, 3, 0, tzinfo=UTC)  # 12:00 KST
 
 # A registered keyed source, so the fake job writes through the real contract gate.
 _FAKE_SOURCE = "dart_disclosures"
+_LONG_MESSAGE = "a" * 580 + " crtfc_key=SECRET123"
 
 
 def _provider(*, budget=1000, reserve=10, windows=(), threshold=3, batch=500):  # type: ignore[no-untyped-def]
@@ -161,6 +163,13 @@ class _FakeSpec:
                 raise ProviderQuotaExhaustedError("quota out")
             if mode == "transport":
                 raise ProviderRetryableError("transport failed")
+            if mode == "read_timeout":
+                try:
+                    raise ReadTimeout("Read timed out. (read timeout=30)")
+                except ReadTimeout as timeout:
+                    raise ProviderRetryableError("KRX transport failed") from timeout
+            if mode == "long_message":
+                raise ProviderRetryableError(_LONG_MESSAGE)
             if mode == "empty":
                 return []
             for _ in range(self._attempts_per_unit):
@@ -451,3 +460,44 @@ def test_chunk_progress_carries_elapsed_and_eta(tmp_path: Path) -> None:
     assert chunk["requests_used"] == 0
     assert chunk["elapsed_s"] == 0.0
     assert chunk["eta_s"] == 0.0
+
+
+def test_report_counts_unit_failures_by_type(tmp_path: Path) -> None:
+    ctx = _ctx(_runtime(tmp_path), _provider())
+    spec = _FakeSpec(
+        [_unit("u0"), _unit("u1"), _unit("u2")],
+        behavior={"u0": "read_timeout", "u2": "read_timeout"},
+    )
+
+    report, emitted = _run(spec, ctx)
+
+    assert report.status == "complete"
+    assert report.unit_failures == 2
+    assert report.failure_types == (("ProviderRetryableError<ReadTimeout", 2),)
+    assert report.last_error is not None
+    assert report.last_error.startswith("ProviderRetryableError<ReadTimeout: KRX transport failed")
+    (done,) = [event for event in emitted if event["phase"] == "done"]
+    assert done["unit_failures"] == 2
+    assert done["failure_types"] == {"ProviderRetryableError<ReadTimeout": 2}
+
+
+def test_clean_run_has_zero_failures(tmp_path: Path) -> None:
+    ctx = _ctx(_runtime(tmp_path), _provider())
+
+    report, _ = _run(_FakeSpec([_unit("u1"), _unit("u2")]), ctx)
+
+    assert (report.unit_failures, report.failure_types, report.last_error) == (0, (), None)
+
+
+def test_unit_failed_log_keeps_full_redacted_message(tmp_path: Path, caplog) -> None:  # type: ignore[no-untyped-def]
+    ctx = _ctx(_runtime(tmp_path), _provider())
+    spec = _FakeSpec([_unit("u0")], behavior={"u0": "long_message"})
+
+    with caplog.at_level("WARNING"):
+        _run(spec, ctx)
+
+    line = next(r.getMessage() for r in caplog.records if "phase=unit_failed" in r.getMessage())
+    assert "a" * 580 in line
+    assert "crtfc_key=***" in line
+    assert "SECRET123" not in line
+    assert "error_type=ProviderRetryableError" in line

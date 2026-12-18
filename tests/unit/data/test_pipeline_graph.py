@@ -1536,7 +1536,10 @@ def test_optional_exception_is_contained(
         steps=(_ok_step("dart_disclosures"), (job, _boom), ("ls_investor_flow", _after)),
     )
     assert ran == ["ls_investor_flow"]
-    assert report.steps[1] == CollectionStepReport(job, "failed", 0, 0, 0)
+    assert report.steps[1] == CollectionStepReport(
+        job, "failed", 0, 0, 0,
+        last_error=f"{error_type.__name__}: kind 403", failure_types=((error_type.__name__, 1),),
+    )
     assert events[1] == {
         "type": "collection", "job": job, "status": "failed",
         "done": 0, "pending_left": 0, "requests_used": 0,
@@ -1611,7 +1614,12 @@ def test_optional_disclosure_coverage_exception_is_failed(tmp_path: Path) -> Non
     report = run_collection_jobs(
         ctx, dry_run=False, emit=lambda payload: None, steps=(("kind_notice_search", _boom),),
     )
-    assert report.steps == (CollectionStepReport("kind_notice_search", "failed", 0, 0, 0),)
+    assert report.steps == (
+        CollectionStepReport(
+            "kind_notice_search", "failed", 0, 0, 0,
+            last_error="DisclosureCoverageError: coverage gap", failure_types=(("DisclosureCoverageError", 1),),
+        ),
+    )
     assert report.complete
 
 
@@ -2817,3 +2825,44 @@ def test_broker_session_series_identity_follows_grant_series_hash(tmp_path: Path
         identities.append(dataset_id_for(graph_module._preview_cash_series(ctx)))
         grant_path.unlink()
     assert identities[0] != identities[1]
+
+
+def test_step_report_propagates_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.jobs import krx as krx_jobs
+    from src.data.jobs import runner
+    from src.data.jobs.runner import JobReport
+    from src.data.pipeline_graph import _run_krx_collection_step
+
+    def _run(spec: object, ctx: object, **kwargs: object) -> JobReport:
+        return JobReport(
+            status="complete", done=1, pending_left=1, requests_used=0,
+            unit_failures=1, failure_types=(("ProviderRetryableError<ReadTimeout", 1),),
+            last_error="ProviderRetryableError<ReadTimeout: read timed out",
+        )
+
+    monkeypatch.setattr(runner, "run_job", _run)
+    monkeypatch.setattr(krx_jobs, "resolve_krx_job", lambda name: name)
+    ctx = build_refresh_context(_scope_runtime(tmp_path))
+
+    step = _run_krx_collection_step(ctx, "krx_daily_market", dry_run=True, emit=lambda payload: None)
+
+    assert (step.status, step.done, step.pending_left) == ("complete", 1, 1)
+    assert step.unit_failures == 1
+    assert step.failure_types == (("ProviderRetryableError<ReadTimeout", 1),)
+    assert step.last_error == "ProviderRetryableError<ReadTimeout: read timed out"
+
+
+def test_failed_required_step_records_error_detail(tmp_path: Path) -> None:
+    ctx = build_refresh_context(_scope_runtime(tmp_path))
+
+    def _boom(inner_ctx: RefreshContext, *, dry_run: bool, emit: object) -> CollectionStepReport:
+        raise RuntimeError("boom")
+
+    report = run_collection_jobs(
+        ctx, dry_run=False, emit=lambda payload: None, steps=(("dart_disclosures", _boom),),
+    )
+
+    (step,) = report.steps
+    assert step.status == "failed"
+    assert step.last_error == "RuntimeError: boom"
+    assert step.failure_types == (("RuntimeError", 1),)

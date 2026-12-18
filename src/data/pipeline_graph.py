@@ -13,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast
 
+from src.core.error_text import error_detail, error_signature
 from src.core.pit import PITDataError
 from src.core.time import KRX_TZ, SessionCalendar
 from src.data.dataset_registry import DatasetRegistry
@@ -36,6 +37,7 @@ from src.data.runtime import DataRuntime
 if TYPE_CHECKING:
     from src.data.broker_grant import BrokerGrant
     from src.data.broker_seal_eligibility import BrokerSealPolicy
+    from src.data.jobs.runner import JobReport
 
 _LOG = logging.getLogger(__name__)
 
@@ -178,6 +180,23 @@ class CollectionStepReport:
     done: int
     pending_left: int
     requests_used: int
+    unit_failures: int = 0
+    failure_types: tuple[tuple[str, int], ...] = ()
+    last_error: str | None = None
+
+
+def _step_from_job(job: str, report: JobReport) -> CollectionStepReport:
+    """Carry a job run's outcome, including unit-level failure causes, into the collection report."""
+    return CollectionStepReport(
+        job=job,
+        status=report.status,
+        done=report.done,
+        pending_left=report.pending_left,
+        requests_used=report.requests_used,
+        unit_failures=report.unit_failures,
+        failure_types=report.failure_types,
+        last_error=report.last_error,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1527,10 +1546,7 @@ def _run_dart_collection_step(
         dry_run=dry_run,
         emit=emit,
     )
-    return CollectionStepReport(
-        job=job_name, status=report.status, done=report.done,
-        pending_left=report.pending_left, requests_used=report.requests_used,
-    )
+    return _step_from_job(job_name, report)
 
 
 def _run_krx_collection_step(
@@ -1561,10 +1577,7 @@ def _run_krx_collection_step(
         dry_run=dry_run,
         emit=emit,
     )
-    return CollectionStepReport(
-        job=job_name, status=report.status, done=report.done,
-        pending_left=report.pending_left, requests_used=report.requests_used,
-    )
+    return _step_from_job(job_name, report)
 
 
 def _run_kis_master_collection_step(
@@ -1594,10 +1607,7 @@ def _run_kis_master_collection_step(
         dry_run=dry_run,
         emit=emit,
     )
-    return CollectionStepReport(
-        job="kis_stock_master", status=report.status, done=report.done,
-        pending_left=report.pending_left, requests_used=report.requests_used,
-    )
+    return _step_from_job("kis_stock_master", report)
 
 
 def _run_dbsec_collection_step(
@@ -1629,10 +1639,7 @@ def _run_dbsec_collection_step(
         dry_run=dry_run,
         emit=emit,
     )
-    return CollectionStepReport(
-        job=job_name, status=report.status, done=report.done,
-        pending_left=report.pending_left, requests_used=report.requests_used,
-    )
+    return _step_from_job(job_name, report)
 
 
 def _run_ls_quote_collection_step(
@@ -1662,10 +1669,7 @@ def _run_ls_quote_collection_step(
         dry_run=dry_run,
         emit=emit,
     )
-    return CollectionStepReport(
-        job=job_name, status=report.status, done=report.done,
-        pending_left=report.pending_left, requests_used=report.requests_used,
-    )
+    return _step_from_job(job_name, report)
 
 
 def _run_kind_collection_step(
@@ -1730,10 +1734,7 @@ def _run_kind_collection_step(
         dry_run=dry_run,
         emit=emit,
     )
-    return CollectionStepReport(
-        job=job_name, status=report.status, done=report.done,
-        pending_left=report.pending_left, requests_used=report.requests_used,
-    )
+    return _step_from_job(job_name, report)
 
 
 def _run_ls_flow_collection_step(
@@ -1774,10 +1775,7 @@ def _run_ls_flow_collection_step(
                 job="ls_investor_flow", status="dry_run", done=0, pending_left=0, requests_used=0
             )
         raise
-    return CollectionStepReport(
-        job="ls_investor_flow", status=report.status, done=report.done,
-        pending_left=report.pending_left, requests_used=report.requests_used,
-    )
+    return _step_from_job("ls_investor_flow", report)
 
 
 def _run_kis_flow_collection_step(
@@ -1824,10 +1822,7 @@ def _run_kis_flow_collection_step(
                 job="kis_investor_flow", status="blocked_until_ls_build", done=0, pending_left=0, requests_used=0
             )
         raise
-    return CollectionStepReport(
-        job="kis_investor_flow", status=report.status, done=report.done,
-        pending_left=report.pending_left, requests_used=report.requests_used,
-    )
+    return _step_from_job("kis_investor_flow", report)
 
 
 def _run_industry_collection_step(
@@ -2036,6 +2031,7 @@ def run_collection_jobs(
             if isinstance(exc, DisclosureCoverageError) and name not in OPTIONAL_COLLECTION_JOBS:
                 report = CollectionStepReport(
                     job=name, status="coverage_gap", done=0, pending_left=0, requests_used=0,
+                    last_error=error_detail(exc), failure_types=((error_signature(exc), 1),),
                 )
                 emit(
                     {
@@ -2060,6 +2056,7 @@ def run_collection_jobs(
             if name in OPTIONAL_COLLECTION_JOBS:
                 report = CollectionStepReport(
                     job=name, status="failed", done=0, pending_left=0, requests_used=0,
+                    last_error=error_detail(exc), failure_types=((error_signature(exc), 1),),
                 )
                 emit(
                     {
@@ -2080,6 +2077,7 @@ def run_collection_jobs(
                 continue
             report = CollectionStepReport(
                 job=name, status="failed", done=0, pending_left=0, requests_used=0,
+                last_error=error_detail(exc), failure_types=((error_signature(exc), 1),),
             )
             emit(
                 {
@@ -2109,14 +2107,16 @@ def run_collection_jobs(
                 "done": report.done,
                 "pending_left": report.pending_left,
                 "requests_used": report.requests_used,
+                "unit_failures": report.unit_failures,
             }
         )
         _LOG.info(
-            "[DATA] stage=refresh_collect job=%s status=%s done=%d pending_left=%d",
+            "[DATA] stage=refresh_collect job=%s status=%s done=%d pending_left=%d unit_failures=%d",
             report.job,
             report.status,
             report.done,
             report.pending_left,
+            report.unit_failures,
         )
         reports.append(report)
     return CollectionReport(steps=tuple(reports), optional=OPTIONAL_COLLECTION_JOBS)

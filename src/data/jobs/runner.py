@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -19,6 +20,7 @@ from typing import Any, Protocol
 
 from src.config.providers import ProviderPolicy, RunnerPolicy
 from src.config.secrets import read_secret
+from src.core.error_text import error_detail, error_message, error_signature
 from src.data.receipt_catalog import ReceiptCatalog
 from src.data.runtime import DataRuntime
 from src.data.scoped_ingestion import ScopedBronzeWriter, ScopedRangePayload, ScopedRawPayload
@@ -155,6 +157,9 @@ class JobReport:
     done: int
     pending_left: int
     requests_used: int
+    unit_failures: int = 0
+    failure_types: tuple[tuple[str, int], ...] = ()
+    last_error: str | None = None
 
 
 def _minutes(hhmm: str) -> int:
@@ -309,6 +314,9 @@ def _emit_done(
     done: int,
     pending_left: int,
     requests_used: int,
+    unit_failures: int = 0,
+    failure_types: tuple[tuple[str, int], ...] = (),
+    last_error: str | None = None,
 ) -> JobReport:
     emit(
         {
@@ -318,17 +326,29 @@ def _emit_done(
             "done": done,
             "pending_left": pending_left,
             "requests_used": requests_used,
+            "unit_failures": unit_failures,
+            "failure_types": dict(failure_types),
         }
     )
     _LOG.info(
-        "[DATA] job=%s phase=done status=%s done=%d pending_left=%d requests_used=%d",
+        "[DATA] job=%s phase=done status=%s done=%d pending_left=%d requests_used=%d unit_failures=%d%s",
         spec_name,
         status,
         done,
         pending_left,
         requests_used,
+        unit_failures,
+        f" failure_types={dict(failure_types)}" if unit_failures > 0 else "",
     )
-    return JobReport(status=status, done=done, pending_left=pending_left, requests_used=requests_used)
+    return JobReport(
+        status=status,
+        done=done,
+        pending_left=pending_left,
+        requests_used=requests_used,
+        unit_failures=unit_failures,
+        failure_types=failure_types,
+        last_error=last_error,
+    )
 
 
 def _run_locked(
@@ -392,6 +412,9 @@ def _run_locked(
     chunks = 0
     status = "complete"
     position = 0
+    unit_failures = 0
+    failure_counts: Counter[str] = Counter()
+    last_error: str | None = None
     started_at = ctx.now()
     while position < len(pending):
         if max_chunks is not None and chunks >= max_chunks:
@@ -426,14 +449,18 @@ def _run_locked(
                 break
             except _ProviderError as exc:
                 failures += 1
+                signature = error_signature(exc)
+                unit_failures += 1
+                failure_counts[signature] += 1
+                last_error = error_detail(exc)
                 _LOG.warning(
                     "[DATA] job=%s phase=unit_failed source=%s unit=%s failures=%d error_type=%s error=%s",
                     spec.name,
                     unit.source,
                     unit.natural_key,
                     failures,
-                    type(exc).__name__,
-                    str(exc)[:200],
+                    signature,
+                    error_message(exc),
                 )
                 if fail_fast or failures >= threshold:
                     break
@@ -480,4 +507,7 @@ def _run_locked(
         spec_name=spec.name, emit=emit, status=status, done=done,
         pending_left=len(pending) - done,
         requests_used=max(0, start_remaining - _ledger_remaining(ctx)),
+        unit_failures=unit_failures,
+        failure_types=tuple(sorted(failure_counts.items())),
+        last_error=last_error,
     )
