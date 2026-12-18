@@ -30,6 +30,7 @@ __all__ = [
     "CaptureResult",
     "capture_open_auction",
     "capture_symbols",
+    "latest_prior_decision",
     "write_auction_rows",
 ]
 
@@ -95,6 +96,14 @@ def _ticker(name: str) -> str:
     return text.split(":")[-1] if ":" in text else text
 
 
+def latest_prior_decision(chain: Sequence[Any], *, session: date) -> Any | None:
+    """Sealed decision with the greatest data_session whose execution_session is on or before ``session``."""
+    candidates = [item for item in chain if item.execution_session <= session]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item.data_session)
+
+
 def capture_symbols(
     chain: Sequence[Any], holdings: Collection[str], *, session: date, limit: int = 80
 ) -> tuple[str, ...]:
@@ -110,10 +119,9 @@ def capture_symbols(
             current = decision
     held = sorted({_ticker(name) for name in holdings})
     if current is None:
-        candidates = [item for item in ordered if item.execution_session <= session]
-        if not candidates:
+        latest = latest_prior_decision(ordered, session=session)
+        if latest is None:
             return ()
-        latest = max(candidates, key=lambda item: item.data_session)
         weights = { _ticker(key): float(value) for key, value in dict(latest.targets).items()}
         return tuple(
             ticker
@@ -178,10 +186,12 @@ def capture_open_auction(
     policy: AuctionCapturePolicy,
     on_batch: Callable[[CaptureBatch], None] | None = None,
     is_transient: Callable[[Exception], bool] = lambda _exc: False,
+    extend_symbols: Callable[[tuple[str, ...]], Sequence[str]] | None = None,
 ) -> CaptureResult:
     """Capture expected-price slots then the open print; emits one batch per finished slot and one for the open phase.
 
     ``is_transient`` marks open-print failures that keep slow polling until the deadline instead of the fast-attempt cap.
+    ``extend_symbols`` is polled with the current universe at each slot and before the open phase; returned names are appended.
     """
     names = tuple(str(name) for name in symbols)
     if not names:
@@ -201,6 +211,30 @@ def capture_open_auction(
     slots_captured = 0
     duration_total = 0.0
     calls_completed = 0
+    refresh_failure_logged = False
+
+    def extend_universe() -> None:
+        nonlocal names, refresh_failure_logged
+        if extend_symbols is None:
+            return
+        try:
+            returned = extend_symbols(names)
+        except Exception as exc:
+            if not refresh_failure_logged:
+                refresh_failure_logged = True
+                _LOG.warning(
+                    "[EXEC] stage=auction_universe status=refresh_failed error=%s",
+                    type(exc).__name__, exc_info=exc,
+                )
+            return
+        known = set(names)
+        added: list[str] = []
+        for candidate in returned:
+            text = str(candidate)
+            if text not in known:
+                known.add(text)
+                added.append(text)
+        names = names + tuple(added)
 
     for idx in expected_idx:
         scheduled = scheduled_list[idx]
@@ -208,6 +242,7 @@ def capture_open_auction(
         wait = (scheduled - now()).total_seconds()
         if wait > 0:
             sleep(wait)
+        extend_universe()
         slot_rows: list[AuctionRow] = []
         for order, symbol in enumerate(names):
             observed_mean = duration_total / calls_completed if calls_completed else 0.0
@@ -246,6 +281,7 @@ def capture_open_auction(
             slots_captured += 1
             if on_batch is not None:
                 on_batch(CaptureBatch(kind="expected", scheduled_at=scheduled, rows=tuple(slot_rows)))
+    extend_universe()
     confirm_from = open_at + timedelta(seconds=int(OPEN_CONFIRM_FROM_S))
     deadline = open_at + timedelta(seconds=int(OPEN_CONFIRM_UNTIL_S))
     wait = (confirm_from - now()).total_seconds()

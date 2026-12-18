@@ -149,7 +149,9 @@ def test_auction_open_live_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert code == 0
     payload = _json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert payload == {"expected_rows": 1, "open_resolved": 1, "symbols": 1, "unresolved": [],
-                       "failed": {}, "slots_expected": 1, "slots_captured": 1, "persist_error": None}
+                       "failed": {}, "slots_expected": 1, "slots_captured": 1, "persist_error": None,
+                       "mode": "decision", "universe_source": "today_decision", "decision_session": "2026-10-02",
+                       "base_decision_session": None, "merged_at": None}
     assert (tmp_path / "out" / "2026-10" / "2026-10-02.parquet").is_file()
 
 
@@ -208,7 +210,6 @@ def test_today_and_closed_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
 
     monkeypatch.undo()
     assert cli._today() == datetime.now(KRX_TZ).date()
-    assert cli._now().tzinfo is not None
     monkeypatch.setattr(cli, "_today", lambda: date(2026, 10, 4))
     decision = SealedDecision(
         date(2026, 10, 1), date(2026, 10, 2), datetime(2026, 10, 1, 20, tzinfo=KRX_TZ),
@@ -217,7 +218,7 @@ def test_today_and_closed_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     monkeypatch.setattr("src.research.operate.read_chain", lambda path: (decision,))
     assert cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path), "--out", str(tmp_path)]) == 0
     assert json.loads(capsys.readouterr().out)["symbols"] == 0
-@pytest.mark.parametrize("scenario", ["closed", "missing", "late_open", "ok", "unresolved", "error"])
+@pytest.mark.parametrize("scenario", ["closed", "late_open", "missing", "ok", "unresolved", "error"])
 def test_scheduled_capture_records_outcome(tmp_path, monkeypatch, scenario):  # type: ignore[no-untyped-def]
     from datetime import date
     from types import SimpleNamespace
@@ -228,71 +229,77 @@ def test_scheduled_capture_records_outcome(tmp_path, monkeypatch, scenario):  # 
     day = date(2026, 10, 8)
     monkeypatch.setattr(cli, "_today", lambda: day)
     monkeypatch.setattr("src.ops.guards.trading_day", lambda _: scenario != "closed")
-    monkeypatch.setattr("src.research.operate.read_chain", lambda _: () if scenario == "missing" else (
+    monkeypatch.setattr("src.research.operate.read_chain", lambda _: (
         SimpleNamespace(execution_session=day),
     ))
     open_at = datetime(2026, 10, 8, 9, 0, tzinfo=KRX_TZ)
     monkeypatch.setattr(cli, "_session_open", lambda _: None if scenario == "late_open" else open_at)
-    monkeypatch.setattr(cli, "_now", lambda: open_at)
 
     def capture(args):  # type: ignore[no-untyped-def]
         if scenario == "error":
             raise ValueError("secret-value")
-        base: dict[str, object] = {"symbols": 1, "expected_rows": 1, "open_resolved": 0,
-                                   "failed": {}, "slots_expected": 1, "slots_captured": 1, "persist_error": None}
-        base["unresolved"] = ["005930"] if scenario == "unresolved" else []
-        return base
+        if scenario == "missing":
+            return _full_result(mode="collect_only", universe_source="previous_decision", decision_session=None,
+                                base_decision_session="2026-10-07")
+        return _full_result(unresolved=["005930"] if scenario == "unresolved" else [],
+                            open_resolved=0 if scenario == "unresolved" else 1)
 
     monkeypatch.setattr(cli, "_run_auction_open", capture)
     events = tmp_path / "events"
     rc = cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
                    "--out", str(tmp_path / "out.json"), "--events-root", str(events)])
-    expected = {"closed": "SKIPPED", "missing": "NO_DECISION", "late_open": "SKIPPED",
+    expected = {"closed": "SKIPPED", "late_open": "SKIPPED", "missing": "OK",
                 "ok": "OK", "unresolved": "DEGRADED", "error": "DEGRADED"}[scenario]
     assert load_run_outcomes(events, day) == {"auction_open": expected}
-    assert rc == (1 if expected in ("NO_DECISION", "DEGRADED") else 0)
+    assert rc == (1 if expected == "DEGRADED" and scenario != "missing" else 0)
     assert "secret-value" not in (events / "2026-10" / "2026-10-08.jsonl").read_text()
 
 
-def test_scheduled_capture_waits_for_late_decision(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
-    from datetime import date, timedelta
+def test_universe_tracker_merges_seal_mid_run_once(monkeypatch):  # type: ignore[no-untyped-def]
     from types import SimpleNamespace
 
     from src.execution import cli
-    from src.ops.run_outcome import load_run_outcomes
 
-    day = date(2026, 10, 8)
-    open_at = datetime(2026, 10, 8, 9, 0, tzinfo=KRX_TZ)
-    clock = {"now": open_at - timedelta(minutes=20), "polls": 0}
+    prior = SimpleNamespace(data_session=date(2026, 10, 6), execution_session=date(2026, 10, 7),
+                            targets={"000001": 0.5})
+    today = SimpleNamespace(data_session=date(2026, 10, 7), execution_session=date(2026, 10, 8),
+                            targets={"000002": 0.5})
+    chain = {"items": [prior]}
+    monkeypatch.setattr("src.research.operate.read_chain", lambda _: tuple(chain["items"]))
+    tracker = cli._UniverseTracker(Path("unused"), (), session=date(2026, 10, 8), limit=80,
+                                   chain=tuple(chain["items"]), now=lambda: datetime(2026, 10, 8, 9, 0, 30, tzinfo=KRX_TZ))
+    initial = tracker.initial()
+    assert initial == ("000001",)
+    assert tracker.metrics()["mode"] == "collect_only"
+    assert tracker.metrics()["base_decision_session"] == "2026-10-07"
+    assert tracker.extend(initial) == (), "no seal yet: nothing to add"
+    chain["items"].append(today)
+    assert tracker.extend(initial) == ("000002",)
+    assert tracker.extend(tracker.universe) == (), "merge happens once per run"
+    assert tracker.universe == ("000001", "000002")
+    metrics = tracker.metrics()
+    assert metrics["mode"] == "decision"
+    assert metrics["universe_source"] == "previous_decision+today_decision"
+    assert metrics["decision_session"] == "2026-10-08"
+    assert metrics["merged_at"] == "2026-10-08T09:00:30+09:00"
 
-    def chain(_):  # type: ignore[no-untyped-def]
-        clock["polls"] += 1
-        return (SimpleNamespace(execution_session=day),) if clock["polls"] > 3 else ()
 
-    def sleep(seconds: float) -> None:
-        clock["now"] += timedelta(seconds=seconds)
+def test_universe_tracker_merge_respects_limit(monkeypatch):  # type: ignore[no-untyped-def]
+    from types import SimpleNamespace
 
-    monkeypatch.setattr(cli, "_today", lambda: day)
-    monkeypatch.setattr("src.ops.guards.trading_day", lambda _: True)
-    monkeypatch.setattr("src.research.operate.read_chain", chain)
-    monkeypatch.setattr(cli, "_session_open", lambda _: open_at)
-    monkeypatch.setattr(cli, "_now", lambda: clock["now"])
-    monkeypatch.setattr(cli.time, "sleep", sleep)
-    monkeypatch.setattr(cli, "_run_auction_open", lambda args: {"unresolved": [], "failed": {},
-                                                                "slots_expected": 1, "slots_captured": 1,
-                                                                "persist_error": None})
-    events = tmp_path / "events"
-    rc = cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
-                   "--out", str(tmp_path / "out.json"), "--events-root", str(events)])
-    assert rc == 0
-    assert load_run_outcomes(events, day) == {"auction_open": "OK"}
-    assert clock["polls"] == 4
+    from src.execution import cli
 
-    clock.update(now=open_at - timedelta(minutes=20), polls=-10**6)
-    rc = cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
-                   "--out", str(tmp_path / "out.json"), "--events-root", str(events)])
-    assert rc == 1
-    assert clock["now"] >= open_at - timedelta(minutes=1)
+    prior = SimpleNamespace(data_session=date(2026, 10, 6), execution_session=date(2026, 10, 7),
+                            targets={"000001": 0.1, "000002": 0.2, "000003": 0.3})
+    today = SimpleNamespace(data_session=date(2026, 10, 7), execution_session=date(2026, 10, 8),
+                            targets={"000004": 0.5, "000005": 0.4})
+    monkeypatch.setattr("src.research.operate.read_chain", lambda _: (prior, today))
+    tracker = cli._UniverseTracker(Path("unused"), (), session=date(2026, 10, 8), limit=3,
+                                   chain=(prior,), now=lambda: datetime(2026, 10, 8, 9, 0, tzinfo=KRX_TZ))
+    initial = tracker.initial()
+    assert len(initial) == 3
+    assert tracker.extend(initial) == ()
+    assert len(tracker.universe) == 3
 
 
 def test_rehearse_cli_success_and_missing_keys(tmp_path, monkeypatch, capsys):  # type: ignore[no-untyped-def]
@@ -395,7 +402,9 @@ def test_rehearse_cli_success_and_missing_keys(tmp_path, monkeypatch, capsys):  
 
 def _full_result(**overrides):  # type: ignore[no-untyped-def]
     base: dict[str, object] = {"symbols": 1, "expected_rows": 1, "open_resolved": 1, "unresolved": [],
-                               "failed": {}, "slots_expected": 1, "slots_captured": 1, "persist_error": None}
+                               "failed": {}, "slots_expected": 1, "slots_captured": 1, "persist_error": None,
+                               "mode": "decision", "universe_source": "today_decision",
+                               "decision_session": "2026-10-08", "base_decision_session": None, "merged_at": None}
     base.update(overrides)
     return base
 
@@ -410,7 +419,9 @@ def test_early_returns_carry_full_shape(tmp_path, monkeypatch, capsys):  # type:
     assert code == 0
     payload = _json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert payload == {"symbols": 0, "expected_rows": 0, "open_resolved": 0, "unresolved": [],
-                       "failed": {}, "slots_expected": 0, "slots_captured": 0, "persist_error": None}
+                       "failed": {}, "slots_expected": 0, "slots_captured": 0, "persist_error": None,
+                       "mode": "collect_only", "universe_source": "none", "decision_session": None,
+                       "base_decision_session": None, "merged_at": None}
 
 
 def test_killed_after_first_slot_keeps_rows(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
@@ -535,7 +546,6 @@ def test_scheduled_degraded_reasons(tmp_path, monkeypatch, metrics, reason):  # 
     monkeypatch.setattr(cli, "_today", lambda: day)
     monkeypatch.setattr("src.ops.guards.trading_day", lambda _: True)
     monkeypatch.setattr(cli, "_session_open", lambda _: open_at)
-    monkeypatch.setattr(cli, "_await_execution_decision", lambda *a: True)
     monkeypatch.setattr(cli, "_run_auction_open", lambda args: dict(metrics))
     events = tmp_path / "events"
     rc = cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
@@ -556,7 +566,6 @@ def test_clean_run_stays_ok(tmp_path, monkeypatch):  # type: ignore[no-untyped-d
     monkeypatch.setattr(cli, "_today", lambda: day)
     monkeypatch.setattr("src.ops.guards.trading_day", lambda _: True)
     monkeypatch.setattr(cli, "_session_open", lambda _: open_at)
-    monkeypatch.setattr(cli, "_await_execution_decision", lambda *a: True)
     emitted: list[dict] = []
     monkeypatch.setattr(cli, "_run_auction_open", lambda args: _full_result())
     monkeypatch.setattr(cli, "_emit", emitted.append)
@@ -638,7 +647,6 @@ def test_scheduled_capture_rejects_invalid_slots(tmp_path, monkeypatch):  # type
     monkeypatch.setattr(cli, "_today", lambda: day)
     monkeypatch.setattr("src.ops.guards.trading_day", lambda _: True)
     monkeypatch.setattr(cli, "_session_open", lambda _: open_at)
-    monkeypatch.setattr(cli, "_await_execution_decision", lambda *a: True)
     monkeypatch.setattr(cli, "_run_auction_open", lambda args: _full_result(slots_expected=None, slots_captured=None))
     events = tmp_path / "events"
     assert cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
@@ -675,7 +683,6 @@ def test_few_untraded_names_do_not_degrade_the_run(tmp_path, monkeypatch, metric
     monkeypatch.setattr(cli, "_today", lambda: day)
     monkeypatch.setattr("src.ops.guards.trading_day", lambda _: True)
     monkeypatch.setattr(cli, "_session_open", lambda _: open_at)
-    monkeypatch.setattr(cli, "_await_execution_decision", lambda *a: True)
     monkeypatch.setattr(cli, "_run_auction_open", lambda args: dict(metrics))
     events = tmp_path / "events"
     rc = cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
@@ -697,7 +704,6 @@ def test_auction_open_unexpected_exception_logs_traceback(tmp_path: Path, monkey
     monkeypatch.setattr("src.research.operate.read_chain", lambda _: (SimpleNamespace(execution_session=day),))
     open_at = datetime(2026, 10, 8, 9, 0, tzinfo=KRX_TZ)
     monkeypatch.setattr(cli, "_session_open", lambda _: open_at)
-    monkeypatch.setattr(cli, "_now", lambda: open_at)
 
     def boom(args):  # type: ignore[no-untyped-def]
         raise RuntimeError("boom")
@@ -714,3 +720,46 @@ def test_auction_open_unexpected_exception_logs_traceback(tmp_path: Path, monkey
     assert failed[0].levelno == logging.ERROR
     assert failed[0].exc_info is not None
     assert "error=RuntimeError" in failed[0].getMessage()
+
+
+def _scheduled_run(tmp_path, monkeypatch, metrics):  # type: ignore[no-untyped-def]
+    from src.execution import cli
+    from src.ops.run_outcome import load_run_outcomes
+
+    day = date(2026, 10, 8)
+    monkeypatch.setattr(cli, "_today", lambda: day)
+    monkeypatch.setattr("src.ops.guards.trading_day", lambda _: True)
+    monkeypatch.setattr(cli, "_session_open", lambda _: datetime(2026, 10, 8, 9, 0, tzinfo=KRX_TZ))
+    monkeypatch.setattr(cli, "_run_auction_open", lambda args: dict(metrics))
+    events = tmp_path / "events"
+    rc = cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
+                   "--out", str(tmp_path / "o"), "--events-root", str(events)])
+    return rc, events, load_run_outcomes(events, day)
+
+
+def test_collect_only_degraded_exits_zero(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    import json as _json
+
+    metrics = _full_result(mode="collect_only", universe_source="previous_decision", decision_session=None,
+                           base_decision_session="2026-10-07", slots_captured=1, slots_expected=2)
+    rc, events, outcomes = _scheduled_run(tmp_path, monkeypatch, metrics)
+    assert rc == 0
+    assert outcomes == {"auction_open": "DEGRADED"}
+    line = (events / "2026-10" / "2026-10-08.jsonl").read_text().strip().splitlines()[-1]
+    assert _json.loads(line)["reason"] == "collect_only:no_decision,slots_incomplete"
+
+
+def test_decision_at_start_failure_keeps_exit_one(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    import json as _json
+
+    rc, events, outcomes = _scheduled_run(tmp_path, monkeypatch, _full_result(failed={"005930": "RuntimeError"}))
+    assert rc == 1
+    assert outcomes == {"auction_open": "DEGRADED"}
+    line = (events / "2026-10" / "2026-10-08.jsonl").read_text().strip().splitlines()[-1]
+    assert _json.loads(line)["reason"] == "symbol_failed"
+
+
+def test_empty_universe_is_skipped(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    rc, _events, outcomes = _scheduled_run(tmp_path, monkeypatch, _full_result(symbols=0))
+    assert rc == 0
+    assert outcomes == {"auction_open": "SKIPPED"}

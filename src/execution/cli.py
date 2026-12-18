@@ -8,10 +8,10 @@ import logging
 import math
 import sys
 import time
-from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timedelta
+from collections.abc import Callable, Mapping, Sequence
+from datetime import date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 
 if TYPE_CHECKING:
     from src.execution.auction_capture import AuctionRow, CaptureBatch
@@ -91,7 +91,15 @@ def _net_holdings(shadow_dir: Path) -> tuple[str, ...]:
     return tuple(sorted(row for row in net.filter(pl.col("net") != 0)["instrument_id"].to_list()))
 
 
-class _AuctionMetrics(TypedDict):
+class _UniverseProvenance(TypedDict):
+    mode: str
+    universe_source: str
+    decision_session: str | None
+    base_decision_session: str | None
+    merged_at: str | None
+
+
+class _AuctionMetrics(_UniverseProvenance):
     symbols: int
     expected_rows: int
     open_resolved: int
@@ -100,6 +108,15 @@ class _AuctionMetrics(TypedDict):
     slots_expected: int
     slots_captured: int
     persist_error: str | None
+
+
+_NO_PROVENANCE: Final[_UniverseProvenance] = {
+    "mode": "collect_only",
+    "universe_source": "none",
+    "decision_session": None,
+    "base_decision_session": None,
+    "merged_at": None,
+}
 
 
 class _AuctionPersister(Protocol):
@@ -133,7 +150,7 @@ def _make_persister(out: Path) -> _AuctionPersister:
     return _Persister()
 
 
-def _empty_auction_result() -> _AuctionMetrics:
+def _empty_auction_result(provenance: _UniverseProvenance = _NO_PROVENANCE) -> _AuctionMetrics:
     return {
         "symbols": 0,
         "expected_rows": 0,
@@ -143,7 +160,83 @@ def _empty_auction_result() -> _AuctionMetrics:
         "slots_expected": 0,
         "slots_captured": 0,
         "persist_error": None,
+        **provenance,
     }
+
+
+class _UniverseTracker:
+    """Owns the capture universe and its provenance for one run; the only reader of the sealed chain after start."""
+
+    def __init__(
+        self,
+        decisions_dir: Path,
+        holdings: Sequence[str],
+        *,
+        session: date,
+        limit: int,
+        chain: Sequence[Any],
+        now: Callable[[], datetime],
+    ) -> None:
+        self._decisions_dir = decisions_dir
+        self._holdings = tuple(holdings)
+        self._session = session
+        self._limit = limit
+        self._chain = chain
+        self._now = now
+        self._mode = "collect_only"
+        self._source = "none"
+        self._decision_session: str | None = None
+        self._base_decision_session: str | None = None
+        self._merged_at: str | None = None
+        self.universe: tuple[str, ...] = ()
+
+    def initial(self) -> tuple[str, ...]:
+        from src.execution.auction_capture import capture_symbols, latest_prior_decision
+
+        if any(item.execution_session == self._session for item in self._chain):
+            self._mode = "decision"
+            self._source = "today_decision"
+            self._decision_session = self._session.isoformat()
+        else:
+            prior = latest_prior_decision(self._chain, session=self._session)
+            if prior is not None:
+                self._source = "previous_decision"
+                self._base_decision_session = prior.execution_session.isoformat()
+        self.universe = capture_symbols(
+            self._chain, self._holdings, session=self._session, limit=self._limit
+        )
+        return self.universe
+
+    def extend(self, current: tuple[str, ...]) -> tuple[str, ...]:
+        from src.execution.auction_capture import capture_symbols
+        from src.research.operate import read_chain
+
+        if self._mode == "decision":
+            self.universe = current
+            return ()
+        chain = read_chain(self._decisions_dir)
+        if not any(item.execution_session == self._session for item in chain):
+            self.universe = current
+            return ()
+        fresh = capture_symbols(chain, self._holdings, session=self._session, limit=self._limit)
+        known = set(current)
+        extra = [symbol for symbol in fresh if symbol not in known][: max(0, self._limit - len(current))]
+        self._mode = "decision"
+        self._source = "previous_decision+today_decision"
+        self._decision_session = self._session.isoformat()
+        self._merged_at = self._now().isoformat(timespec="seconds")
+        _LOG.info("[EXEC] stage=auction_universe status=merged added=%d total=%d", len(extra), len(current) + len(extra))
+        self.universe = (*current, *extra)
+        return tuple(extra)
+
+    def metrics(self) -> _UniverseProvenance:
+        return {
+            "mode": self._mode,
+            "universe_source": self._source,
+            "decision_session": self._decision_session,
+            "base_decision_session": self._base_decision_session,
+            "merged_at": self._merged_at,
+        }
 
 
 def _run_auction_open(args: argparse.Namespace) -> _AuctionMetrics:
@@ -153,7 +246,6 @@ def _run_auction_open(args: argparse.Namespace) -> _AuctionMetrics:
     from src.execution.auction_capture import (
         AuctionCapturePolicy,
         capture_open_auction,
-        capture_symbols,
     )
     from src.research.operate import read_chain
 
@@ -170,9 +262,17 @@ def _run_auction_open(args: argparse.Namespace) -> _AuctionMetrics:
         _LOG.info("[EXEC] auction capture skipped: %s is not a regular 09:00 session", session.isoformat())
         return _empty_auction_result()
     holdings = _net_holdings(Path(args.shadow_dir))
-    symbols = capture_symbols(chain, holdings, session=session, limit=limit)
+    tracker = _UniverseTracker(
+        Path(args.decisions_dir),
+        holdings,
+        session=session,
+        limit=limit,
+        chain=chain,
+        now=lambda: _datetime.now(KRX_TZ),
+    )
+    symbols = tracker.initial()
     if not symbols:
-        return _empty_auction_result()
+        return _empty_auction_result(tracker.metrics())
     from src.config.providers import load_provider_policy
     from src.config.runtime import load_runtime_config
     from src.integrations.errors import ProviderRetryableError
@@ -196,19 +296,22 @@ def _run_auction_open(args: argparse.Namespace) -> _AuctionMetrics:
         policy=capture_policy,
         on_batch=persist.on_batch,
         is_transient=lambda exc: isinstance(exc, ProviderRetryableError),
+        extend_symbols=tracker.extend,
     )
     persist.finalize(result.rows)
+    final_universe = tracker.universe
     opened = {row.symbol for row in result.rows if row.kind == "open"}
     expected = sum(1 for row in result.rows if row.kind == "expected")
     return {
-        "symbols": len(symbols),
+        "symbols": len(final_universe),
         "expected_rows": expected,
         "open_resolved": len(opened),
-        "unresolved": sorted(set(symbols) - opened),
+        "unresolved": sorted(set(final_universe) - opened),
         "failed": dict(sorted(result.failed.items())),
         "slots_expected": result.slots_expected,
         "slots_captured": result.slots_captured,
         "persist_error": persist.persist_error,
+        **tracker.metrics(),
     }
 
 
@@ -354,29 +457,8 @@ def _run_rehearse(args: argparse.Namespace) -> Mapping[str, object]:
     }
 
 
-_DECISION_POLL_S = 15.0
-
-
-def _now() -> datetime:
-    from src.core.time import KRX_TZ
-
-    return datetime.now(KRX_TZ)
-
-
-def _await_execution_decision(decisions_dir: Path, session: date, deadline: datetime) -> bool:
-    """Poll the sealed chain until it holds a decision for ``session`` or ``deadline`` passes."""
-    from src.research.operate import read_chain
-
-    while True:
-        if any(item.execution_session == session for item in read_chain(decisions_dir)):
-            return True
-        if _now() >= deadline:
-            return False
-        time.sleep(_DECISION_POLL_S)
-
-
 def _scheduled_capture(args: argparse.Namespace) -> int:
-    from src.core.time import KRX_TZ, OPEN_SNAPSHOT_OFFSETS_MIN
+    from src.core.time import KRX_TZ
     from src.ops.guards import trading_day
     from src.ops.run_outcome import record_run_outcome
 
@@ -390,15 +472,13 @@ def _scheduled_capture(args: argparse.Namespace) -> int:
         record("SKIPPED", "non_trading_day")
         return 0
     try:
-        open_at = _session_open(today)
-        if open_at is None:
+        if _session_open(today) is None:
             record("SKIPPED", "non_regular_open")
             return 0
-        last_snapshot = open_at + timedelta(minutes=max(OPEN_SNAPSHOT_OFFSETS_MIN))
-        if not _await_execution_decision(args.decisions_dir, today, last_snapshot):
-            record("NO_DECISION", "missing_execution_decision")
-            return 1
         result = _run_auction_open(args)
+        if result["symbols"] == 0:
+            record("SKIPPED", "empty_universe", result)
+            return 0
         reasons: list[str] = []
         if result["slots_captured"] < result["slots_expected"]:
             reasons.append("slots_incomplete")
@@ -409,6 +489,10 @@ def _scheduled_capture(args: argparse.Namespace) -> int:
         unexplained = set(result.get("unresolved", ())) - set(result.get("failed", {}))
         if len(unexplained) > _UNRESOLVED_MAX_RATIO * result.get("symbols", 0):
             reasons.append("unresolved_auction")
+        if result["mode"] == "collect_only":
+            record("DEGRADED" if reasons else "OK", ",".join(["collect_only:no_decision", *reasons]), result)
+            _emit(result)
+            return 0
         if reasons:
             record("DEGRADED", ",".join(reasons), result)
             return 1

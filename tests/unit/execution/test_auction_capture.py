@@ -1000,3 +1000,92 @@ def test_no_failures_no_summary(caplog: pytest.LogCaptureFixture) -> None:
     result = _capture(_StubClient(), ["a"], day, clock)
     assert result.failed == {}
     assert _auction_warnings(caplog) == []
+
+
+def test_extend_called_per_slot_and_before_open() -> None:
+    day = date(2026, 10, 8)
+    clock = _Clock(_morning(day))
+    calls: list[tuple[str, ...]] = []
+
+    def spy(current: tuple[str, ...]) -> tuple[str, ...]:
+        calls.append(current)
+        return ()
+
+    result = _capture(_StubClient(), ["A", "B"], day, clock, extend_symbols=spy)
+    slots = len(OPEN_SNAPSHOT_OFFSETS_MIN)
+    assert len(calls) == slots + 1
+    assert set(calls) == {("A", "B")}
+    assert result.slots_captured == slots
+
+
+def test_extend_appends_without_reorder(caplog: pytest.LogCaptureFixture) -> None:
+    day = date(2026, 10, 8)
+    clock = _Clock(_morning(day))
+    slots = len(OPEN_SNAPSHOT_OFFSETS_MIN)
+    assert slots >= 3
+    calls: list[tuple[str, ...]] = []
+
+    def extend(current: tuple[str, ...]) -> tuple[str, ...]:
+        calls.append(current)
+        return ("B", "C", "C") if len(calls) == 3 else ()
+
+    result = _capture(_StubClient(), ["A", "B"], day, clock, extend_symbols=extend)
+    by_kind: dict[str, dict[str, list[datetime]]] = {}
+    for row in result.rows:
+        by_kind.setdefault(row.kind, {}).setdefault(row.symbol, []).append(row.scheduled_at)
+    assert len(by_kind["expected"]["A"]) == slots
+    assert len(by_kind["expected"]["B"]) == slots
+    assert len(by_kind["expected"]["C"]) == slots - 2
+    assert len(by_kind["open"]["C"]) == 1
+    keys = [(row.symbol, row.kind, row.scheduled_at) for row in result.rows]
+    assert len(keys) == len(set(keys))
+    assert calls[-1] == ("A", "B", "C")
+
+
+def test_extend_failure_is_isolated(caplog: pytest.LogCaptureFixture) -> None:
+    day = date(2026, 10, 8)
+    clock = _Clock(_morning(day))
+    calls = 0
+
+    def broken(current: tuple[str, ...]) -> tuple[str, ...]:
+        nonlocal calls
+        calls += 1
+        raise ValueError("torn chain")
+
+    caplog.set_level(logging.WARNING, logger="src.execution.auction_capture")
+    result = _capture(_StubClient(), ["A", "B"], day, clock, extend_symbols=broken)
+    assert calls == len(OPEN_SNAPSHOT_OFFSETS_MIN) + 1
+    assert result.slots_captured == len(OPEN_SNAPSHOT_OFFSETS_MIN)
+    assert {row.symbol for row in result.rows if row.kind == "open"} == {"A", "B"}
+    refresh = [r for r in caplog.records if "stage=auction_universe status=refresh_failed" in r.getMessage()]
+    assert len(refresh) == 1
+
+
+def test_extend_not_called_for_past_slots() -> None:
+    day = date(2026, 10, 8)
+    offsets = sorted(OPEN_SNAPSHOT_OFFSETS_MIN)
+    clock = _Clock(_open_at(day) + timedelta(minutes=offsets[0], seconds=30))
+    calls = 0
+
+    def spy(current: tuple[str, ...]) -> tuple[str, ...]:
+        nonlocal calls
+        calls += 1
+        return ()
+
+    _capture(_StubClient(), ["A"], day, clock, extend_symbols=spy)
+    assert calls == (len(offsets) - 1) + 1
+
+
+def test_latest_prior_decision_matches_capture_symbols_fallback() -> None:
+    from src.execution.auction_capture import latest_prior_decision
+
+    d0, d1, d2, d3 = (date(2026, 9, 28) + timedelta(days=i) for i in range(4))
+    chain = (
+        _sealed(d0, d1, {"KRX:000001": 0.2}, _morning(d1)),
+        _sealed(d1, d2, {"KRX:000002": 0.5}, _morning(d2)),
+    )
+    picked = latest_prior_decision(chain, session=d3)
+    assert picked is not None
+    assert picked.data_session == d1
+    assert capture_symbols(chain, [], session=d3) == ("000002",)
+    assert latest_prior_decision(chain, session=d0) is None
