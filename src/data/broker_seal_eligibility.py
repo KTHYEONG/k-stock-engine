@@ -52,6 +52,7 @@ class BrokerSealPolicy(BaseModel):
     index_abs_diff_max: float = Field(ge=0.0)
     index_scale: Decimal
     min_evidence_sessions: int = Field(ge=1)
+    min_tradable_share: float = Field(ge=0.0, le=1.0)
 
 
 def load_broker_seal_policy(path: Path) -> BrokerSealPolicy:

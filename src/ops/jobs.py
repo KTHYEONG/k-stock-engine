@@ -34,6 +34,8 @@ from src.ops.run_outcome import record_run_outcome
 if TYPE_CHECKING:
     import polars as pl
 
+    from src.data.broker_grant import BrokerGrant
+    from src.data.broker_seal_eligibility import BrokerSealPolicy
     from src.data.receipt_catalog import ReceiptCatalog, ReceiptIndexEntry
     from src.data.runtime import DataRuntime
     from src.ops.alert_policy import IncidentKind
@@ -248,12 +250,31 @@ def _data_session_present(data_root: Path, session: date) -> bool:
     return False
 
 
+def _active_broker_grant(data_root: Path) -> BrokerGrant | None:
+    """The unresolved broker grant (a KRX-absent session sealed from broker evidence); never raises."""
+    from src.data.broker_grant import GRANT_DIR, load_active_grant
+    from src.data.receipt_catalog import ReceiptCatalog
+    from src.data.runtime import resolve_data_runtime
+
+    try:
+        runtime = resolve_data_runtime(data_root=Path(data_root))
+        state_root = runtime.workspace.state_root
+        if not (Path(state_root) / GRANT_DIR).is_dir():
+            return None
+        return load_active_grant(state_root=state_root, catalog=ReceiptCatalog(runtime.workspace.bronze_root / "catalog"))
+    except (PITDataError, OSError):
+        return None
+
+
 def _silver_lag_session(data_root: Path, today: date) -> date | None:
-    """The previous session when Silver's ordinary universe ends before it, else None; never raises."""
+    """The lagging session (the active broker grant, else the previous session when Silver's universe ends before it); never raises."""
     from src.data.dataset_registry import DatasetRegistry
     from src.data.datasets import universe_sessions
     from src.data.runtime import resolve_data_runtime
 
+    broker_grant = _active_broker_grant(data_root)
+    if broker_grant is not None:
+        return broker_grant.session
     try:
         runtime = resolve_data_runtime(data_root=Path(data_root))
         universe_id = DatasetRegistry(runtime.workspace.state_root).require("ordinary_universe")
@@ -278,12 +299,75 @@ def _catchup_build(data_root: Path, *, decision_time: datetime) -> None:
     )
 
 
+def _reconcile_broker(data_root: Path, grant: BrokerGrant) -> dict[str, object]:
+    """Compare the rebuilt KRX partition of a broker-sealed session with its panel; never raises."""
+    import polars as pl
+
+    from src.config import load_runtime_config
+    from src.data import broker_daily_panel as panel
+    from src.data import broker_seal_eligibility as seal
+    from src.data.dataset_registry import DatasetRegistry
+    from src.data.receipt_catalog import ReceiptCatalog
+    from src.data.runtime import resolve_data_runtime
+
+    iso = grant.session.isoformat()
+    try:
+        runtime = resolve_data_runtime(data_root=Path(data_root))
+        workspace = runtime.workspace
+        policy = seal.load_broker_seal_policy(load_runtime_config().broker_seal)
+        dataset_id = DatasetRegistry(workspace.state_root).require("daily_market")
+        krx = _silver_session_frame(workspace.silver_root, dataset_id, grant.session)
+        if krx is None:
+            raise PITDataError(f"KRX daily-market partition is missing for {iso}")
+        report = panel.reconcile_broker_session(
+            broker=pl.read_parquet(grant.panel_path), krx=krx,
+            catalog=ReceiptCatalog(workspace.bronze_root / "catalog"),
+            session=grant.session, previous=grant.universe_carry_from,
+        )
+        panel.write_broker_reconciled(report, state_root=workspace.state_root, session=grant.session)
+    except Exception as exc:
+        _LOG.warning("[DATA] stage=broker_reconcile status=FAILED session=%s error=%s", iso, type(exc).__name__)
+        return {"broker_reconcile_error": type(exc).__name__}
+    close_eq, base_eq = report["close_eq_rate"], report["base_eq_rate"]
+    _LOG.info(
+        "[DATA] stage=broker_reconcile session=%s close_eq=%s base_eq=%s new_listing_excluded=%s",
+        iso, close_eq, base_eq, report["new_listing_excluded"],
+    )
+    failed = _reconcile_failures(report, policy)
+    result: dict[str, object] = {"broker_reconciled": iso, "new_listing_excluded": report["new_listing_excluded"]}
+    if failed:
+        result.update({"broker_krx_mismatch": True, "broker_mismatch_fields": failed})
+        _LOG.warning("[DATA] stage=broker_reconcile status=MISMATCH session=%s fields=%s", iso, ",".join(failed))
+    return result
+
+
+_EXACT_RATE: Final = 1.0
+
+
+def _reconcile_failures(report: Mapping[str, object], policy: BrokerSealPolicy) -> list[str]:
+    """Equality fields below their minimum; a missing rate (nothing compared) counts as a failure."""
+    minima: tuple[tuple[str, float], ...] = (
+        ("base_eq_rate", _EXACT_RATE),
+        ("close_eq_rate", _EXACT_RATE),
+        ("high_eq_rate", policy.ohlc_eq_min),
+        ("low_eq_rate", policy.ohlc_eq_min),
+        ("price_state_eq_rate", policy.ohlc_eq_min),
+    )
+    failed: list[str] = []
+    for field, minimum in minima:
+        rate = report.get(field)
+        if not isinstance(rate, (int, float)) or rate < minimum:
+            failed.append(field)
+    return failed
+
+
 def _run_catchup(data_root: Path, today: date, moment: datetime) -> dict[str, object]:
     """Close a Silver lag before evening collection: collect the lagging KRX session once, then rebuild; never raises."""
     lag = _silver_lag_session(data_root, today)
     if lag is None:
         return {}
     lag_iso = lag.isoformat()
+    broker_grant = _active_broker_grant(data_root)
     metrics: dict[str, object] = {"lag_session": lag_iso}
     try:
         if not _data_session_present(data_root, lag):
@@ -303,11 +387,18 @@ def _run_catchup(data_root: Path, today: date, moment: datetime) -> dict[str, ob
         _LOG.warning("[OPS] stage=catchup_build status=FAILED lag_session=%s error=%s", lag_iso, type(exc).__name__)
         return {**metrics, "catchup_build_error": type(exc).__name__}
     _LOG.info("[OPS] stage=catchup_build status=OK lag_session=%s", lag_iso)
-    return {**metrics, "catchup_build": "OK"}
+    result: dict[str, object] = {**metrics, "catchup_build": "OK"}
+    if broker_grant is not None and broker_grant.session == lag:
+        result.update(_reconcile_broker(data_root, broker_grant))
+    return result
 
 
 def _catchup_unresolved(catchup: Mapping[str, object]) -> str | None:
-    """The DEGRADED reason when a detected Silver lag was not closed, else None."""
+    """The DEGRADED reason when a detected Silver lag was not closed or a broker session was not reconciled, else None."""
+    if catchup.get("broker_krx_mismatch"):
+        return "broker_krx_mismatch"
+    if "broker_reconcile_error" in catchup:
+        return "broker_reconcile_error"
     if not catchup or catchup.get("catchup_build") == "OK":
         return None
     if "krx_collect_error" in catchup:
@@ -1205,6 +1296,182 @@ def _run_seal_phases(
     )
 
 
+@dataclass(frozen=True)
+class BrokerSealCheck:
+    allowed: bool
+    reason: str
+    grant: BrokerGrant | None
+
+
+_REGULAR_OPEN: Final = (9, 0, 0)
+_ELIGIBILITY_MAX_AGE_DAYS: Final = 4
+
+
+def _verified_open(day: date) -> datetime:
+    from src.core.krx_calendar import verified_session_open, xkrx_calendar_through
+
+    for moment in xkrx_calendar_through(day).sessions:
+        local = moment.astimezone(KRX_TZ)
+        if local.date() == day:
+            return verified_session_open(day, local)
+    raise PITDataError(f"{day.isoformat()} is not an XKRX session")
+
+
+def _at_regular_open(moment: datetime) -> bool:
+    return (moment.hour, moment.minute, moment.second) == _REGULAR_OPEN
+
+
+def _eligibility_document(state_root: Path) -> Mapping[str, object] | None:
+    from src.data.broker_seal_eligibility import BROKER_SEAL_ELIGIBILITY_FILE
+
+    try:
+        document = json.loads((Path(state_root) / BROKER_SEAL_ELIGIBILITY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def _string_list(value: object) -> list[str]:
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def _broker_seal_check(root: Path, *, today: date, data_session: date, now: datetime) -> BrokerSealCheck:
+    """Whether a KRX-absent session may be sealed from broker evidence; never raises, any failure refuses."""
+    try:
+        return _broker_seal_check_unguarded(root, today=today, data_session=data_session, now=now)
+    except Exception as exc:
+        _LOG.warning("[OPS] stage=broker_seal_check status=FAILED error=%s", type(exc).__name__)
+        return BrokerSealCheck(allowed=False, reason=f"check_error:{type(exc).__name__}", grant=None)
+
+
+def _broker_seal_check_unguarded(root: Path, *, today: date, data_session: date, now: datetime) -> BrokerSealCheck:
+    """Whether a KRX-absent session may be sealed from broker evidence; ``reason`` is the first failing item."""
+    import polars as pl
+
+    from src.config import load_runtime_config
+    from src.data import broker_daily_panel as panel
+    from src.data import broker_seal_eligibility as seal
+    from src.data.broker_grant import BrokerGrant, load_active_grant
+    from src.data.daily_market_silver import PriceState
+    from src.data.dataset_registry import DatasetRegistry
+    from src.data.datasets import file_sha256
+    from src.data.evidence_sources import DBSEC_SERIES_CHART_SOURCE, DBSEC_TICKER_MASTER_SOURCE, KRX_DAILY_MARKET_SOURCE
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
+    from src.data.runtime import resolve_data_runtime
+
+    def _refused(reason: str) -> BrokerSealCheck:
+        return BrokerSealCheck(allowed=False, reason=reason, grant=None)
+
+    def _success(entry: ReceiptIndexEntry | None) -> bool:
+        return entry is not None and entry.status is EvidenceStatus.SUCCESS
+
+    workspace = resolve_data_runtime(data_root=Path(root)).workspace
+    state_root = workspace.state_root
+    eligibility = _eligibility_document(state_root)
+    if eligibility is None:
+        return _refused("no_eligibility")
+    if eligibility.get("eligible") is not True:
+        return _refused("ineligible")
+    try:
+        evaluated = _aware(datetime.fromisoformat(str(eligibility.get("evaluated_at"))))
+    except ValueError:
+        return _refused("stale_eligibility")
+    age_days = (now.astimezone(KRX_TZ).date() - evaluated.astimezone(KRX_TZ).date()).days
+    if not 0 <= age_days <= _ELIGIBILITY_MAX_AGE_DAYS:
+        return _refused("stale_eligibility")
+    try:
+        opens_regular = _at_regular_open(_verified_open(today)) and _at_regular_open(_verified_open(data_session))
+    except PITDataError:
+        opens_regular = False
+    if not opens_regular:
+        return _refused("shifted_session")
+    try:
+        previous = _previous_session(today)
+    except PITDataError:
+        previous = None
+    if data_session != previous:
+        return _refused("not_previous_session")
+    try:
+        before_data = _previous_session(data_session)
+    except PITDataError:
+        return _refused("consecutive_broker_session")
+    catalog = ReceiptCatalog(workspace.bronze_root / "catalog")
+    try:
+        active = load_active_grant(state_root=state_root, catalog=catalog)
+    except PITDataError:
+        return _refused("consecutive_broker_session")
+    before_entry = catalog.latest(source=KRX_DAILY_MARKET_SOURCE, natural_keys={before_data.isoformat()}).get(
+        before_data.isoformat()
+    )
+    if active is not None or not _success(before_entry):
+        return _refused("consecutive_broker_session")
+
+    iso = data_session.isoformat()
+    policy = seal.load_broker_seal_policy(load_runtime_config().broker_seal)
+    panel_path = Path(state_root) / panel.BROKER_PANEL_DIR / f"session={iso}" / "part.parquet"
+    try:
+        dataset_id = DatasetRegistry(state_root).require("daily_market")
+        krx_before = _silver_session_frame(workspace.silver_root, dataset_id, before_data)
+        broker_frame = pl.read_parquet(panel_path) if panel_path.is_file() else None
+    except (PITDataError, OSError, pl.exceptions.PolarsError):
+        return _refused("panel_incomplete")
+    if broker_frame is None or krx_before is None:
+        return _refused("panel_incomplete")
+    if set(broker_frame.get_column("policy_version").unique().to_list()) != {panel.BROKER_PANEL_REVISION}:
+        return _refused("panel_incomplete")
+    tradable = PriceState.TRADABLE.value
+    broker_tradable = int((broker_frame.get_column("price_state") == tradable).sum())
+    krx_tradable = int((krx_before.get_column("price_state") == tradable).sum())
+    if broker_tradable < policy.min_tradable_share * krx_tradable:
+        return _refused("panel_incomplete")
+
+    series = catalog.latest(source=DBSEC_SERIES_CHART_SOURCE, natural_keys={iso}).get(iso)
+    if series is None or not _success(series):
+        return _refused("series_missing")
+    master = catalog.latest(source=DBSEC_TICKER_MASTER_SOURCE, natural_keys={iso}).get(iso)
+    if master is None or not _success(master):
+        return _refused("master_missing")
+    grant = BrokerGrant(
+        session=data_session,
+        panel_path=str(panel_path),
+        panel_sha256=file_sha256(panel_path),
+        series_content_hash=series.content_hash,
+        universe_carry_from=before_data,
+        created_at=_aware(now).isoformat(),
+    )
+    return BrokerSealCheck(allowed=True, reason="", grant=grant)
+
+
+def _seal_from_broker(
+    root: Path, *, job: str, source: str, today: date, data_session: date, now: Callable[[], datetime],
+    started: float, base_metrics: Mapping[str, object], grant: BrokerGrant,
+) -> int:
+    """Write the grant, seal the session from broker evidence and record it as DEGRADED sealed_from_broker."""
+    from src.data.broker_grant import write_broker_grant
+    from src.data.runtime import resolve_data_runtime
+
+    state_root = resolve_data_runtime(data_root=Path(root)).workspace.state_root
+    try:
+        write_broker_grant(grant, state_root=state_root)
+    except PITDataError as exc:
+        _record(root, job, "DEGRADED", today, _aware(now()), reason=type(exc).__name__, metrics=dict(base_metrics))
+        return 1
+    result = _run_seal_phases(root, today=today, data_session=data_session, now=now, base_metrics=base_metrics)
+    if result.outcome != "SEALED" or result.sealed_at is None:
+        _record(root, job, result.outcome, today, _aware(now()), reason=result.reason, metrics=result.metrics)
+        return 1
+    eligibility = _eligibility_document(state_root) or {}
+    metrics: dict[str, object] = {
+        **result.metrics,
+        "elapsed_s": time.monotonic() - started,
+        "broker_grant": grant.created_at,
+        "eligibility_sessions": _string_list(eligibility.get("evidence_sessions")),
+    }
+    _record(root, job, "DEGRADED", today, _aware(now()), reason="sealed_from_broker", metrics=metrics)
+    _resolve_after_seal(root, today=today, now=now, sealed_at=result.sealed_at, source=source)
+    return 0
+
+
 def _morning_impl(
     root: Path, *, today: date, data_session: date, now: Callable[[], datetime],
     started: float, wait: KrxWait, wait_s: float,
@@ -1216,11 +1483,15 @@ def _morning_impl(
             if wait.last_poll_raised and wait.last_error is not None
             else "krx_absent_at_deadline"
         )
+        check = _broker_seal_check(root, today=today, data_session=data_session, now=_aware(now()))
+        if check.grant is not None:
+            return _seal_from_broker(root, job="morning", source="morning", today=today, data_session=data_session,
+                                     now=now, started=started, base_metrics=base_metrics, grant=check.grant)
         _record(
             root, "morning", "NO_DECISION", today, _aware(now()), reason=reason,
             metrics={**base_metrics, "peak_rss_mb": _peak_rss_mb(), "node_peak_rss_mb": {},
                       "polls": wait.polls, "poll_errors": wait.poll_errors,
-                      "last_poll_error": wait.last_error},
+                      "last_poll_error": wait.last_error, "broker_seal_refused": check.reason},
         )
         # KRX simply had no T-1 bars: expected no-action (one NO_SEAL page via the unit hook); a raising poll pages.
         return DEFERRED_EXIT if reason == "krx_absent_at_deadline" else 1
@@ -1344,10 +1615,19 @@ def morning_late(data_root: Path, *, today: date, now: Callable[[], datetime]) -
             return 1
         wait_s = time.monotonic() - poll_start
         if not present:
+            check = _broker_seal_check(root, today=today, data_session=data_session, now=_aware(now()))
+            if check.grant is not None:
+                return _seal_from_broker(
+                    root, job=MORNING_LATE_JOB, source="morning_late", today=today, data_session=data_session,
+                    now=now, started=mono_start,
+                    base_metrics={"data_session": data_session.isoformat(), "rerun_of": rerun_of, "late": True,
+                                  "wait_s": wait_s},
+                    grant=check.grant,
+                )
             _record(root, MORNING_LATE_JOB, "NO_DECISION", today, _aware(now()), reason="krx_absent_late",
                     metrics={"data_session": data_session.isoformat(), "wait_s": wait_s, "late": True,
                              "rerun_of": rerun_of, "peak_rss_mb": _peak_rss_mb(),
-                             "node_peak_rss_mb": {}})
+                             "node_peak_rss_mb": {}, "broker_seal_refused": check.reason})
             return DEFERRED_EXIT
         base_metrics: dict[str, object] = {
             "data_session": data_session.isoformat(), "rerun_of": rerun_of,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import json
 import os
@@ -3854,3 +3855,496 @@ def test_shadow_failure_still_degraded(tmp_path: Path, monkeypatch: pytest.Monke
 
     assert result.outcome == "DEGRADED"
     assert result.reason == "PITDataError"
+
+
+# --- sealed-from-broker gate (part 3c) -------------------------------------------------------------------------
+
+BROKER_SESSION = date(2026, 10, 7)
+BROKER_PREVIOUS = date(2026, 10, 6)
+BROKER_NOW = datetime(2026, 10, 8, 8, 30, tzinfo=KRX_TZ)
+_REAL_PREVIOUS_SESSION = jobs._previous_session
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+class _SealCatalog:
+    def __init__(self, entries: dict[str, dict[str, SimpleNamespace]]) -> None:
+        self.entries = entries
+
+    def latest(self, *, source: str, natural_keys: object) -> dict[str, SimpleNamespace]:
+        table = self.entries.get(source, {})
+        return {key: table[key] for key in natural_keys if key in table}  # type: ignore[attr-defined]
+
+
+def _receipt(payload_path: Path | None = None, *, status: str = "SUCCESS", content_hash: str = "series-hash") -> SimpleNamespace:
+    from src.data.receipt_catalog import EvidenceStatus
+
+    return SimpleNamespace(
+        status=getattr(EvidenceStatus, status), content_hash=content_hash, payload_path=payload_path,
+    )
+
+
+def _closing_frame(session: date, closes: dict[str, int], *, policy_version: str, source: str | None = None) -> object:
+    import polars as pl
+
+    from src.data.daily_market_silver import _SCHEMA
+
+    rows = [
+        {
+            "session": session, "instrument_id": f"KRX:{ticker}", "ticker": ticker, "market": "KOSPI",
+            "open": 1010, "high": 1100, "low": 990, "close": close, "change": 50, "base_price": 1000,
+            "volume": 500, "trading_value": 2_000_000, "market_cap": 1_050_000, "listed_shares": 1000,
+            "fluc_rate": 5.0, "price_state": "tradable", "invalid_reason": None,
+            "available_at": datetime(session.year, session.month, session.day, 18, 0, tzinfo=KRX_TZ),
+            "source_hash": "source", "policy_version": policy_version,
+        }
+        for ticker, close in closes.items()
+    ]
+    schema = dict(_SCHEMA) if source is None else {**_SCHEMA, "source": pl.String}
+    if source is not None:
+        for row in rows:
+            row["source"] = source
+    return pl.DataFrame(rows, schema=schema)
+
+
+
+def _write_eligibility(state: Path, *, evaluated: str, eligible: bool = True) -> None:
+    target = state / "broker_shadow" / "eligibility.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps({"eligible": eligible, "reasons": [], "evidence_sessions": [BROKER_PREVIOUS.isoformat()],
+                    "evaluated_at": evaluated}),
+        encoding="utf-8",
+    )
+
+
+def _write_silver(silver: Path, session: date, frame: object) -> None:
+    part = silver / "ds" / f"session={session.isoformat()}" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    frame.write_parquet(part)  # type: ignore[attr-defined]
+
+
+def _broker_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, broker_closes: dict[str, int] | None = None,
+) -> SimpleNamespace:
+    """Shadow state for a KRX-absent morning of BROKER_SESSION: eligible verdict, panel, receipts and LS master."""
+    import src.config as config_module
+    import src.data.broker_daily_panel as panel
+    import src.data.dataset_registry as registry_module
+    import src.data.receipt_catalog as catalog_module
+    import src.data.runtime as runtime_module
+    from src.data.broker_daily_panel import BROKER_PANEL_REVISION
+    from src.data.evidence_sources import (
+        DBSEC_SERIES_CHART_SOURCE,
+        DBSEC_TICKER_MASTER_SOURCE,
+        KRX_DAILY_MARKET_SOURCE,
+        LS_QUOTE_MASTER_SOURCE,
+    )
+
+    state, silver, bronze = tmp_path / "state", tmp_path / "silver", tmp_path / "bronze"
+    closes = {"000001": 1050, "000002": 2050}
+    master_raw = json.dumps({"rows": [{"shcode": "000001"}]}).encode("utf-8")
+    master_path = tmp_path / "ls_quote_master.json"
+    master_path.write_bytes(master_raw)
+    payloads = {str(master_path): master_raw}
+    entries: dict[str, dict[str, SimpleNamespace]] = {
+        KRX_DAILY_MARKET_SOURCE: {BROKER_PREVIOUS.isoformat(): _receipt()},
+        DBSEC_SERIES_CHART_SOURCE: {BROKER_SESSION.isoformat(): _receipt(content_hash="series-hash")},
+        DBSEC_TICKER_MASTER_SOURCE: {BROKER_SESSION.isoformat(): _receipt()},
+        LS_QUOTE_MASTER_SOURCE: {BROKER_PREVIOUS.isoformat(): _receipt(
+            master_path, content_hash=hashlib.sha256(master_raw).hexdigest(),
+        )},
+    }
+    _write_eligibility(state, evaluated="2026-10-07T20:40:00+09:00")
+    panel_path = panel.write_broker_panel(
+        _closing_frame(BROKER_SESSION, broker_closes or closes, policy_version=BROKER_PANEL_REVISION, source="broker"),
+        state_root=state, session=BROKER_SESSION,
+    )
+    _write_silver(silver, BROKER_PREVIOUS, _closing_frame(BROKER_PREVIOUS, closes, policy_version="krx-daily-market-v1"))
+    _write_silver(silver, BROKER_SESSION, _closing_frame(BROKER_SESSION, closes, policy_version="krx-daily-market-v1"))
+
+    class _Registry:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def require(self, kind: str) -> str:
+            return "ds"
+
+    catalog = _SealCatalog(entries)
+    monkeypatch.setattr(runtime_module, "resolve_data_runtime", lambda data_root: SimpleNamespace(
+        workspace=SimpleNamespace(state_root=state, silver_root=silver, bronze_root=bronze)))
+    monkeypatch.setattr(catalog_module, "ReceiptCatalog", lambda root: catalog)
+    monkeypatch.setattr(registry_module, "DatasetRegistry", _Registry)
+    monkeypatch.setattr(config_module, "load_runtime_config", lambda: SimpleNamespace(
+        broker_seal=_REPO_ROOT / "config" / "data" / "broker_seal.toml"))
+    monkeypatch.setattr(panel, "read_payload", lambda path: payloads[str(path)])
+    return SimpleNamespace(state=state, silver=silver, entries=entries, panel_path=panel_path)
+
+
+def _grant_for_env(env: SimpleNamespace) -> object:
+    from src.data.broker_grant import BrokerGrant
+
+    return BrokerGrant(
+        session=BROKER_SESSION,
+        panel_path=str(env.panel_path),
+        panel_sha256=hashlib.sha256(env.panel_path.read_bytes()).hexdigest(),
+        series_content_hash="series-hash",
+        universe_carry_from=BROKER_PREVIOUS,
+        created_at="2026-10-08T08:31:00+09:00",
+    )
+
+
+def _no_eligibility(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    (env.state / "broker_shadow" / "eligibility.json").unlink()
+
+
+def _ineligible(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_eligibility(env.state, evaluated="2026-10-07T20:40:00+09:00", eligible=False)
+
+
+def _stale(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_eligibility(env.state, evaluated="2026-10-03T20:40:00+09:00")
+
+
+def _shifted(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "_verified_open", lambda day: datetime(day.year, day.month, day.day, 10, tzinfo=KRX_TZ))
+
+
+def _active_grant(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.broker_grant import BrokerGrant, write_broker_grant
+
+    write_broker_grant(
+        BrokerGrant(session=date(2026, 10, 5), panel_path="unused", panel_sha256="0" * 64,
+                    series_content_hash="unused", universe_carry_from=date(2026, 10, 2),
+                    created_at="2026-10-05T08:31:00+09:00"),
+        state_root=env.state,
+    )
+
+
+def _before_krx_missing(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.evidence_sources import KRX_DAILY_MARKET_SOURCE
+
+    env.entries[KRX_DAILY_MARKET_SOURCE].pop(BROKER_PREVIOUS.isoformat())
+
+
+def _panel_missing(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.panel_path.unlink()
+
+
+def _panel_short(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.broker_daily_panel import BROKER_PANEL_REVISION, write_broker_panel
+
+    write_broker_panel(
+        _closing_frame(BROKER_SESSION, {"000001": 1050}, policy_version=BROKER_PANEL_REVISION, source="broker"),
+        state_root=env.state, session=BROKER_SESSION,
+    )
+
+
+def _series_missing(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.evidence_sources import DBSEC_SERIES_CHART_SOURCE
+
+    env.entries[DBSEC_SERIES_CHART_SOURCE].pop(BROKER_SESSION.isoformat())
+
+
+def _master_missing(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.evidence_sources import DBSEC_TICKER_MASTER_SOURCE
+
+    env.entries[DBSEC_TICKER_MASTER_SOURCE].pop(BROKER_SESSION.isoformat())
+
+
+def _noop(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    return None
+
+
+def _stale_unparseable(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_eligibility(env.state, evaluated="not-a-timestamp")
+
+
+def _raising_previous(unknown: date) -> object:
+    real = _REAL_PREVIOUS_SESSION
+
+    def _previous(day: date) -> date:
+        if day == unknown:
+            raise PITDataError(f"no XKRX session before {day.isoformat()}")
+        return real(day)
+
+    return _previous
+
+
+def _previous_of_today_unknown(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "_previous_session", _raising_previous(DAY))
+
+
+def _previous_of_session_unknown(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "_previous_session", _raising_previous(BROKER_SESSION))
+
+
+def _grant_unreadable(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = env.state / "broker_shadow" / "grants" / "session=2026-10-05.json"
+    target.parent.mkdir(parents=True)
+    target.write_text("{not json", encoding="utf-8")
+
+
+def _krx_before_partition_missing(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    (env.silver / "ds" / f"session={BROKER_PREVIOUS.isoformat()}" / "part.parquet").unlink()
+
+
+def _calendar_unavailable(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _unknown(day: date) -> datetime:
+        raise PITDataError(f"{day.isoformat()} is not an XKRX session")
+
+    monkeypatch.setattr(jobs, "_verified_open", _unknown)
+
+
+def _panel_other_revision(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.broker_daily_panel import write_broker_panel
+
+    write_broker_panel(
+        _closing_frame(BROKER_SESSION, {"000001": 1050, "000002": 2050}, policy_version="broker-daily-market-shadow-v1",
+                       source="broker"),
+        state_root=env.state, session=BROKER_SESSION,
+    )
+
+
+def _registry_unavailable(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.data.dataset_registry as registry_module
+
+    class _Missing:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def require(self, kind: str) -> str:
+            raise PITDataError(f"{kind} is not registered")
+
+    monkeypatch.setattr(registry_module, "DatasetRegistry", _Missing)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "data_session", "reason"),
+    [
+        (_no_eligibility, BROKER_SESSION, "no_eligibility"),
+        (_ineligible, BROKER_SESSION, "ineligible"),
+        (_stale, BROKER_SESSION, "stale_eligibility"),
+        (_shifted, BROKER_SESSION, "shifted_session"),
+        (_noop, BROKER_PREVIOUS, "not_previous_session"),
+        (_active_grant, BROKER_SESSION, "consecutive_broker_session"),
+        (_before_krx_missing, BROKER_SESSION, "consecutive_broker_session"),
+        (_panel_missing, BROKER_SESSION, "panel_incomplete"),
+        (_panel_short, BROKER_SESSION, "panel_incomplete"),
+        (_series_missing, BROKER_SESSION, "series_missing"),
+        (_master_missing, BROKER_SESSION, "master_missing"),
+        (_stale_unparseable, BROKER_SESSION, "stale_eligibility"),
+        (_previous_of_today_unknown, BROKER_SESSION, "not_previous_session"),
+        (_previous_of_session_unknown, BROKER_SESSION, "consecutive_broker_session"),
+        (_grant_unreadable, BROKER_SESSION, "consecutive_broker_session"),
+        (_krx_before_partition_missing, BROKER_SESSION, "panel_incomplete"),
+        (_registry_unavailable, BROKER_SESSION, "panel_incomplete"),
+        (_calendar_unavailable, BROKER_SESSION, "shifted_session"),
+        (_panel_other_revision, BROKER_SESSION, "panel_incomplete"),
+    ],
+)
+def test_broker_seal_check_refuses_with_first_failing_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutate: object, data_session: date, reason: str,
+) -> None:
+    env = _broker_env(tmp_path, monkeypatch)
+    mutate(env, monkeypatch)  # type: ignore[operator]
+    check = jobs._broker_seal_check(tmp_path, today=DAY, data_session=data_session, now=BROKER_NOW)
+    assert (check.allowed, check.reason, check.grant) == (False, reason, None)
+
+
+def test_broker_seal_check_allows_and_only_builds_the_grant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _broker_env(tmp_path, monkeypatch)
+    check = jobs._broker_seal_check(tmp_path, today=DAY, data_session=BROKER_SESSION, now=BROKER_NOW)
+    assert check.allowed
+    assert check.reason == ""
+    assert (check.grant.session, check.grant.universe_carry_from) == (BROKER_SESSION, BROKER_PREVIOUS)
+    assert check.grant.panel_sha256 == _grant_for_env(env).panel_sha256
+    assert check.grant.series_content_hash == "series-hash"
+    assert not (env.state / "broker_shadow" / "grants").exists()
+
+
+def test_morning_krx_absent_seals_from_broker_as_degraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _broker_env(tmp_path, monkeypatch)
+    calls: list[str] = []
+    _morning_stubs(monkeypatch, calls, datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
+    monkeypatch.setattr(jobs, "_previous_session", _REAL_PREVIOUS_SESSION)
+    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
+    records = _capture_records(monkeypatch)
+    clock = _Clock(_morning_now())
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 0
+    assert calls == ["build", "decide", "shadow"]
+    record = records[-1]
+    assert (record["job"], record["outcome"], record["reason"]) == ("morning", "DEGRADED", "sealed_from_broker")
+    assert record["metrics"]["eligibility_sessions"] == [BROKER_PREVIOUS.isoformat()]
+    assert (env.state / "broker_shadow" / "grants" / "session=2026-10-07.json").is_file()
+
+
+def test_morning_krx_absent_refused_keeps_no_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _broker_env(tmp_path, monkeypatch)
+    _ineligible(env, monkeypatch)
+    calls: list[str] = []
+    _morning_stubs(monkeypatch, calls, datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
+    monkeypatch.setattr(jobs, "_previous_session", _REAL_PREVIOUS_SESSION)
+    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
+    records = _capture_records(monkeypatch)
+    clock = _Clock(_morning_now())
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
+    assert calls == []
+    record = records[-1]
+    assert (record["outcome"], record["reason"]) == ("NO_DECISION", "krx_absent_at_deadline")
+    assert record["metrics"]["broker_seal_refused"] == "ineligible"
+
+
+def test_morning_late_krx_absent_seals_from_broker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops.jobs import MORNING_LATE_JOB, morning_late
+
+    _broker_env(tmp_path, monkeypatch)
+    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ))
+    monkeypatch.setattr(jobs, "_previous_session", _REAL_PREVIOUS_SESSION)
+    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
+    records = _capture_records(monkeypatch)
+    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
+    assert calls == ["build", "decide", "shadow"]
+    record = records[-1]
+    assert (record["job"], record["outcome"], record["reason"]) == (MORNING_LATE_JOB, "DEGRADED", "sealed_from_broker")
+    assert record["metrics"]["late"] is True
+
+
+def test_silver_lag_session_returns_active_grant_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "_active_broker_grant", lambda root: SimpleNamespace(session=BROKER_SESSION))
+    assert jobs._silver_lag_session(tmp_path, DAY) == BROKER_SESSION
+
+
+def test_catchup_reconciles_broker_session_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _broker_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(jobs, "_active_broker_grant", lambda root: _grant_for_env(env))
+    _lag_stubs(monkeypatch, bronze=False, poll=True)
+    _refresh_recorder(monkeypatch)
+    metrics = jobs._run_catchup(tmp_path, DAY, _morning_now())
+    assert metrics["catchup_build"] == "OK"
+    assert metrics["broker_reconciled"] == BROKER_SESSION.isoformat()
+    assert metrics["new_listing_excluded"] == 1
+    assert "broker_krx_mismatch" not in metrics
+    assert (env.state / "broker_shadow" / "reconciled" / "2026-10-07.json").is_file()
+
+
+def test_catchup_close_mismatch_degrades_collection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _trading(monkeypatch, True)
+    _healthy_guard(monkeypatch)
+    # 000001 is in the previous LS master and differs; 000002 is a same-day listing and is excluded from the rates.
+    env = _broker_env(tmp_path, monkeypatch, broker_closes={"000001": 1051, "000002": 9999})
+    monkeypatch.setattr(jobs, "_active_broker_grant", lambda root: _grant_for_env(env))
+    _lag_stubs(monkeypatch, bronze=False, poll=True)
+    _refresh_recorder(monkeypatch)
+    records = _capture_records(monkeypatch)
+    assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert records[-1]["outcome"] == "DEGRADED"
+    assert records[-1]["reason"] == "broker_krx_mismatch"
+    assert records[-1]["metrics"]["broker_krx_mismatch"] is True
+    assert records[-1]["metrics"]["new_listing_excluded"] == 1
+
+
+def test_broker_seal_check_outside_xkrx_calendar_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(PITDataError):
+        jobs._verified_open(date(2026, 10, 10))
+
+
+def test_active_broker_grant_reads_grant_and_ignores_unreadable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _broker_env(tmp_path, monkeypatch)
+    assert jobs._active_broker_grant(tmp_path) is None
+    from src.data.broker_grant import write_broker_grant
+
+    write_broker_grant(_grant_for_env(env), state_root=env.state)
+    assert jobs._active_broker_grant(tmp_path) == _grant_for_env(env)
+    (env.state / "broker_shadow" / "grants" / "session=2026-10-07.json").write_text("{not json", encoding="utf-8")
+    assert jobs._active_broker_grant(tmp_path) is None
+
+
+def test_catchup_missing_krx_partition_is_reconcile_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _trading(monkeypatch, True)
+    _healthy_guard(monkeypatch)
+    env = _broker_env(tmp_path, monkeypatch)
+    (env.silver / "ds" / f"session={BROKER_SESSION.isoformat()}" / "part.parquet").unlink()
+    monkeypatch.setattr(jobs, "_active_broker_grant", lambda root: _grant_for_env(env))
+    _lag_stubs(monkeypatch, bronze=False, poll=True)
+    _refresh_recorder(monkeypatch)
+    records = _capture_records(monkeypatch)
+    assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 1
+    assert records[-1]["reason"] == "broker_reconcile_error"
+    assert records[-1]["metrics"]["broker_reconcile_error"] == "PITDataError"
+
+
+def test_catchup_missing_previous_ls_master_is_reconcile_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.evidence_sources import LS_QUOTE_MASTER_SOURCE
+
+    env = _broker_env(tmp_path, monkeypatch)
+    env.entries[LS_QUOTE_MASTER_SOURCE].pop(BROKER_PREVIOUS.isoformat())
+    monkeypatch.setattr(jobs, "_active_broker_grant", lambda root: _grant_for_env(env))
+    _lag_stubs(monkeypatch, bronze=False, poll=True)
+    _refresh_recorder(monkeypatch)
+    metrics = jobs._run_catchup(tmp_path, DAY, _morning_now())
+    assert metrics["broker_reconcile_error"] == "PITDataError"
+    assert "broker_reconciled" not in metrics
+
+
+def test_seal_from_broker_records_grant_conflict_as_degraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.data.broker_grant import write_broker_grant
+
+    env = _broker_env(tmp_path, monkeypatch)
+    write_broker_grant(_grant_for_env(env), state_root=env.state)
+    records = _capture_records(monkeypatch)
+    code = jobs._seal_from_broker(
+        tmp_path, job="morning", source="morning", today=DAY, data_session=BROKER_SESSION,
+        now=lambda: BROKER_NOW, started=0.0, base_metrics={"data_session": BROKER_SESSION.isoformat()},
+        grant=_grant_for_env(env),
+    )
+    assert code == 1
+    assert (records[-1]["outcome"], records[-1]["reason"]) == ("DEGRADED", "PITDataError")
+
+
+def test_seal_from_broker_unsealed_result_is_recorded_as_is(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _broker_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(jobs, "_run_seal_phases", lambda root, **kwargs: jobs.SealRun(
+        "NO_DECISION", "PITDataError", {"data_session": BROKER_SESSION.isoformat()}, None))
+    records = _capture_records(monkeypatch)
+    code = jobs._seal_from_broker(
+        tmp_path, job="morning", source="morning", today=DAY, data_session=BROKER_SESSION,
+        now=lambda: BROKER_NOW, started=0.0, base_metrics={}, grant=_grant_for_env(env),
+    )
+    assert code == 1
+    assert (records[-1]["outcome"], records[-1]["reason"]) == ("NO_DECISION", "PITDataError")
+    assert (env.state / "broker_shadow" / "grants" / "session=2026-10-07.json").is_file()
+
+
+def test_morning_broker_check_error_keeps_no_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _broker_env(tmp_path, monkeypatch)
+    calls: list[str] = []
+    _morning_stubs(monkeypatch, calls, datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
+    monkeypatch.setattr(jobs, "_previous_session", _REAL_PREVIOUS_SESSION)
+    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
+    monkeypatch.setattr(jobs, "_verified_open", lambda day: (_ for _ in ()).throw(OSError("calendar gone")))
+    records = _capture_records(monkeypatch)
+    clock = _Clock(_morning_now())
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
+    assert calls == []
+    record = records[-1]
+    assert (record["outcome"], record["reason"]) == ("NO_DECISION", "krx_absent_at_deadline")
+    assert record["metrics"]["broker_seal_refused"] == "check_error:OSError"
+
+
+def test_morning_late_broker_check_error_keeps_no_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.ops.jobs import morning_late
+
+    _broker_env(tmp_path, monkeypatch)
+    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ))
+    monkeypatch.setattr(jobs, "_previous_session", _REAL_PREVIOUS_SESSION)
+    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
+    monkeypatch.setattr(jobs, "_verified_open", lambda day: (_ for _ in ()).throw(OSError("calendar gone")))
+    records = _capture_records(monkeypatch)
+    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    assert morning_late(tmp_path, today=DAY, now=lambda: now) == jobs.DEFERRED_EXIT
+    assert calls == []
+    record = records[-1]
+    assert (record["outcome"], record["reason"]) == ("NO_DECISION", "krx_absent_late")
+    assert record["metrics"]["broker_seal_refused"] == "check_error:OSError"
+

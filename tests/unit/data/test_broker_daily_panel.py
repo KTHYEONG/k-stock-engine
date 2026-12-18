@@ -380,6 +380,15 @@ def test_compare_written_once(tmp_path: Path) -> None:
     assert json.loads(before)["n_compared"] == 1
 
 
+def test_reconciliation_written_once(tmp_path: Path) -> None:
+    report = {"session": ISO, "new_listing_excluded": 0}
+
+    first = panel.write_broker_reconciled(report, state_root=tmp_path, session=SESSION)
+    assert first == tmp_path / panel.BROKER_RECONCILED_DIR / f"{ISO}.json"
+    assert panel.write_broker_reconciled({**report, "new_listing_excluded": 3}, state_root=tmp_path, session=SESSION) is None
+    assert json.loads(first.read_text(encoding="utf-8"))["new_listing_excluded"] == 0
+
+
 def _mutate_row(payloads: FakeCatalog, source: str, key: str, mutate: Any) -> None:
     entry = payloads.entries[source][key]
     document = json.loads(payloads.payloads[str(entry.payload_path)])

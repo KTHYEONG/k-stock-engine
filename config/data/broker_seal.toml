@@ -9,3 +9,4 @@ value_rel_p99_max = 0.01
 index_abs_diff_max = 0.005
 index_scale = "1"            # Decimal divisor applied to DB index Prpr; owner adjusts only from series_compare evidence
 min_evidence_sessions = 1
+min_tradable_share = 0.99    # broker panel TRADABLE rows vs KRX tradable rows of the previous session (sealed-from-broker gate)

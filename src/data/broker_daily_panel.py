@@ -31,14 +31,19 @@ __all__ = [
     "BROKER_COMPARE_DIR",
     "BROKER_PANEL_DIR",
     "BROKER_PANEL_REVISION",
+    "BROKER_RECONCILED_DIR",
     "build_broker_session_frame",
     "compare_broker_session",
+    "quote_master_tickers",
+    "reconcile_broker_session",
     "write_broker_compare",
     "write_broker_panel",
+    "write_broker_reconciled",
 ]
 
 BROKER_PANEL_DIR: Final = "broker_shadow/daily_market"
 BROKER_COMPARE_DIR: Final = "broker_shadow/compare"
+BROKER_RECONCILED_DIR: Final = "broker_shadow/reconciled"
 BROKER_PANEL_REVISION: Final = "broker-daily-market-shadow-v2"
 
 _ANSWERED: Final = frozenset({EvidenceStatus.SUCCESS, EvidenceStatus.EMPTY})
@@ -356,9 +361,51 @@ def compare_broker_session(*, broker: pl.DataFrame, krx: pl.DataFrame, session: 
     return report
 
 
+def quote_master_tickers(catalog: ReceiptCatalog, *, session: date) -> frozenset[str]:
+    """Tickers of the LS quote master of ``session``; a missing or unsuccessful master fails closed."""
+    iso = session.isoformat()
+    entry = catalog.latest(source=LS_QUOTE_MASTER_SOURCE, natural_keys={iso}).get(iso)
+    if entry is None or not _success(entry):
+        raise PITDataError(f"ls quote master is missing for {iso}")
+    return frozenset(_text(row, "shcode") for row in _envelope_rows(entry, session=session))
+
+
+def reconcile_broker_session(
+    *, broker: pl.DataFrame, krx: pl.DataFrame, catalog: ReceiptCatalog, session: date, previous: date,
+) -> dict[str, object]:
+    """Compare as ``compare_broker_session`` does, excluding listings absent from the previous session's LS master."""
+    known = quote_master_tickers(catalog, session=previous)
+    listed = pl.col("ticker").is_in(sorted(known))
+    universe = set(krx.get_column("ticker").to_list()) | set(broker.get_column("ticker").to_list())
+    kept_krx = krx.filter(listed)
+    kept_broker = broker.filter(listed)
+    report = compare_broker_session(broker=kept_broker, krx=kept_krx, session=session)
+    krx_state = {str(row["ticker"]): row["price_state"] for row in kept_krx.iter_rows(named=True)}
+    broker_state = {str(row["ticker"]): row["price_state"] for row in kept_broker.iter_rows(named=True)}
+    both = set(krx_state) & set(broker_state)
+    report["price_state_eq_rate"] = (
+        sum(krx_state[t] == broker_state[t] for t in both) / len(both) if both else None
+    )
+    report["new_listing_excluded"] = len(universe - known)
+    return report
+
+
 def write_broker_compare(report: Mapping[str, object], *, state_root: Path, session: date) -> Path | None:
     """Write the comparison once; returns None when it already exists."""
     target = Path(state_root) / BROKER_COMPARE_DIR / f"{session.isoformat()}.json"
+    if target.exists():
+        return None
+    encoded = json.dumps(dict(report), ensure_ascii=False, sort_keys=True) + "\n"
+    def _write(path: str) -> None:
+        Path(path).write_text(encoded, encoding="utf-8")
+
+    _atomic_write(target, _write)
+    return target
+
+
+def write_broker_reconciled(report: Mapping[str, object], *, state_root: Path, session: date) -> Path | None:
+    """Write the post-KRX reconciliation once; returns None when it already exists."""
+    target = Path(state_root) / BROKER_RECONCILED_DIR / f"{session.isoformat()}.json"
     if target.exists():
         return None
     encoded = json.dumps(dict(report), ensure_ascii=False, sort_keys=True) + "\n"

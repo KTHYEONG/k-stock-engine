@@ -685,6 +685,7 @@ def _broker_policy(**overrides: object) -> object:
         "index_abs_diff_max": 0.01,
         "index_scale": Decimal("2"),
         "min_evidence_sessions": 1,
+        "min_tradable_share": 0.99,
     }
     values.update(overrides)
     return BrokerSealPolicy.model_validate(values)
