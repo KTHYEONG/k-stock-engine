@@ -15,6 +15,7 @@ import requests
 
 from src.integrations.errors import (
     DartApiError,
+    DartPaginationDriftError,
     ProviderQuotaExhaustedError,
     ProviderRetryableError,
     ProviderTerminalError,
@@ -31,6 +32,7 @@ __all__ = [
     "DartCorpCodeRecord",
     "DartCorporateActionPage",
     "DartDividendPage",
+    "DartPaginationDriftError",
     "DisclosureListing",
     "ProviderQuotaExhaustedError",
     "ProviderRetryableError",
@@ -332,6 +334,8 @@ class DartApiClient:
 
         Raises:
             ValueError: ``start > end`` or ``page_count`` outside ``[1, 100]``.
+            DartPaginationDriftError: ``total_page`` or ``total_count`` changed between pages.
+                It is a ``DartApiError``; the client does not retry.
             DartApiError: pagination metadata is missing, contradictory or unbounded, a row lacks
                 receipt identity, one receipt carries contradictory rows, or ``total_count`` is
                 absent or not a non-negative integer.
@@ -381,7 +385,9 @@ class DartApiClient:
                 if total_page < 1:
                     raise DartApiError("DART disclosure pagination metadata is invalid")
             if expected_total is not None and total_page != expected_total:
-                raise DartApiError("DART disclosure pagination metadata is contradictory")
+                raise DartPaginationDriftError(
+                    f"DART disclosure pagination drift: total_page {expected_total}->{total_page} at page {page_no}"
+                )
             expected_total = total_page
             if page_no > total_page:
                 raise DartApiError("DART disclosure pagination metadata is contradictory")
@@ -395,7 +401,9 @@ class DartApiClient:
             if reported_total < 0:
                 raise DartApiError("DART disclosure pagination metadata is invalid")
             if expected_reported is not None and reported_total != expected_reported:
-                raise DartApiError("DART disclosure pagination metadata is contradictory")
+                raise DartPaginationDriftError(
+                    f"DART disclosure pagination drift: total_count {expected_reported}->{reported_total} at page {page_no}"
+                )
             expected_reported = reported_total
             for item in raw:
                 if not isinstance(item, dict):

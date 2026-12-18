@@ -31,3 +31,7 @@ class ProviderQuotaExhaustedError(ProviderError):
 
 class DartApiError(ProviderError):
     """DART transport failure; catch ``ProviderError`` in new code."""
+
+
+class DartPaginationDriftError(DartApiError):
+    """DART's declared ``total_page`` or ``total_count`` changed between pages of one listing pass."""

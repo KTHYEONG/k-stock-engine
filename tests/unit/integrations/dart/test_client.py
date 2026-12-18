@@ -1287,3 +1287,57 @@ def test_collector_list_disclosure_window_delegates() -> None:
     empty._client = None
     with pytest.raises(PITDataError, match="not configured"):
         empty.list_disclosure_window(date(2024, 1, 1), date(2024, 1, 2))
+
+
+def test_disclosure_window_total_count_change_is_drift() -> None:
+    from datetime import date
+
+    from src.integrations.dart.client import DartApiClient, DartApiError, DartPaginationDriftError
+
+    pages = {
+        "1": {"status": "000", "total_page": "2", "total_count": 150, "list": [_disclosure_row("20240101000001")]},
+        "2": {"status": "000", "total_page": "2", "total_count": 151, "list": [_disclosure_row("20240101000002")]},
+    }
+    client = DartApiClient(
+        api_key="key", quota_provider="OpenDART", min_interval=0.0,
+        request_json=lambda _e, p: pages[p["page_no"]],
+    )
+
+    with pytest.raises(DartPaginationDriftError, match="total_count 150->151 at page 2") as info:
+        client.list_disclosure_window(date(2024, 1, 1), date(2024, 1, 2))
+
+    assert isinstance(info.value, DartApiError)
+
+
+def test_disclosure_window_total_page_change_is_drift() -> None:
+    from datetime import date
+
+    from src.integrations.dart.client import DartApiClient, DartPaginationDriftError
+
+    pages = {
+        "1": {"status": "000", "total_page": "2", "total_count": 150, "list": [_disclosure_row("20240101000001")]},
+        "2": {"status": "000", "total_page": "3", "total_count": 150, "list": [_disclosure_row("20240101000002")]},
+    }
+    client = DartApiClient(
+        api_key="key", quota_provider="OpenDART", min_interval=0.0,
+        request_json=lambda _e, p: pages[p["page_no"]],
+    )
+
+    with pytest.raises(DartPaginationDriftError, match="total_page 2->3 at page 2"):
+        client.list_disclosure_window(date(2024, 1, 1), date(2024, 1, 2))
+
+
+def test_disclosure_window_invalid_total_page_is_not_drift() -> None:
+    from datetime import date
+
+    from src.integrations.dart.client import DartApiClient, DartApiError, DartPaginationDriftError
+
+    client = DartApiClient(
+        api_key="key", quota_provider="OpenDART", min_interval=0.0,
+        request_json=lambda _e, _p: {"status": "000", "total_page": "many", "total_count": 1, "list": []},
+    )
+
+    with pytest.raises(DartApiError) as info:
+        client.list_disclosure_window(date(2024, 1, 1), date(2024, 1, 2))
+
+    assert not isinstance(info.value, DartPaginationDriftError)

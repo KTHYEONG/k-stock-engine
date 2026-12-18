@@ -1426,3 +1426,101 @@ def test_dividend_envelope_unchanged_by_helper_rename(tmp_path: Path) -> None:
         sort_keys=True,
     ).encode("utf-8")
     assert payload.payload == expected
+
+
+class _DriftingCollector(_Collector):
+    """Raises pagination drift for the first ``drift_calls`` listings, then returns one row."""
+
+    def __init__(self, *, drift_calls: int, error: Exception | None = None) -> None:
+        super().__init__()
+        self._drift_left = drift_calls
+        self._error = error
+        self.calls = 0
+
+    def list_disclosure_window(self, start, end, *, disclosure_filter=None, detail_type=None):  # type: ignore[no-untyped-def]
+        from src.integrations.dart.client import DisclosureListing
+        from src.integrations.errors import DartPaginationDriftError
+
+        self.calls += 1
+        if self._drift_left > 0:
+            self._drift_left -= 1
+            raise self._error or DartPaginationDriftError("DART disclosure pagination drift: test")
+        row = {"rcept_no": "20160330001234", "rcept_dt": "20160330", "corp_code": CORP,
+               "corp_name": "T", "report_nm": "X", "rm": ""}
+        return DisclosureListing(records=(row,), reported_total=1, raw_rows=1)
+
+
+def _open_window_unit(tmp_path: Path, collector, closed: bool = False):  # type: ignore[no-untyped-def]
+    from datetime import UTC as _UTC
+    from datetime import datetime as _datetime
+
+    from src.data.jobs.dart import DartDisclosuresJob
+
+    runtime = _runtime(tmp_path)
+    _disclosure_fixtures(runtime)
+    now = _datetime(2026, 9, 27, 3, 0, tzinfo=_UTC)
+    ctx = _ctx(runtime, _provider(), collector=collector, now=lambda: now)
+    units = DartDisclosuresJob().pending(ctx)
+    today = "2026-09-27"
+    if closed:
+        unit = next(u for u in units if u.payload["window_end"] < today)
+    else:
+        (unit,) = [u for u in units if u.payload["window_end"] >= today and u.natural_key.startswith("A:")]
+    return ctx, unit
+
+
+def test_open_window_drift_retries_then_succeeds(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from src.data.jobs.dart import DartDisclosuresJob
+
+    collector = _DriftingCollector(drift_calls=1)
+    ctx, unit = _open_window_unit(tmp_path, collector)
+
+    with caplog.at_level(logging.WARNING, logger="src.data.jobs.dart"):
+        (payload,) = DartDisclosuresJob().fetch(ctx, [unit])
+
+    assert collector.calls == 2
+    assert json.loads(payload.payload)["raw_rows"] == 1
+    warnings = [r for r in caplog.records if "phase=open_window_drift" in r.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+
+
+def test_open_window_drift_exhausts_and_raises(tmp_path: Path) -> None:
+    from src.data.jobs.dart import DartDisclosuresJob
+    from src.integrations.errors import DartPaginationDriftError
+
+    collector = _DriftingCollector(drift_calls=10)
+    ctx, unit = _open_window_unit(tmp_path, collector)
+
+    with pytest.raises(DartPaginationDriftError):
+        DartDisclosuresJob().fetch(ctx, [unit])
+
+    assert collector.calls == 3
+
+
+def test_closed_window_drift_not_retried(tmp_path: Path) -> None:
+    from src.data.jobs.dart import DartDisclosuresJob
+    from src.integrations.errors import DartPaginationDriftError
+
+    collector = _DriftingCollector(drift_calls=1)
+    ctx, unit = _open_window_unit(tmp_path, collector, closed=True)
+
+    with pytest.raises(DartPaginationDriftError):
+        DartDisclosuresJob().fetch(ctx, [unit])
+
+    assert collector.calls == 1
+
+
+def test_open_window_other_error_not_retried(tmp_path: Path) -> None:
+    from src.data.jobs.dart import DartDisclosuresJob
+    from src.integrations.errors import DartApiError
+
+    collector = _DriftingCollector(drift_calls=10, error=DartApiError("DART status 020: limit"))
+    ctx, unit = _open_window_unit(tmp_path, collector)
+
+    with pytest.raises(DartApiError):
+        DartDisclosuresJob().fetch(ctx, [unit])
+
+    assert collector.calls == 1

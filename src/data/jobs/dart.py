@@ -14,6 +14,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING, Final
 
 from src.core.pit import EvidenceKind, PITDataError
 from src.data.collection import dart_fact_scoped_payload
@@ -36,7 +37,15 @@ from src.data.scoped_ingestion import FACT_SOURCE, ScopedRawPayload, dart_fact_n
 from src.integrations.dart.dividend_decision import is_dividend_decision_title
 from src.integrations.dart.earnings_release import classify_earnings_release_title
 from src.integrations.dart.xbrl import is_transport_failure_page
-from src.integrations.errors import ProviderQuotaExhaustedError, ProviderRetryableError
+from src.integrations.errors import (
+    DartPaginationDriftError,
+    ProviderQuotaExhaustedError,
+    ProviderRetryableError,
+)
+
+if TYPE_CHECKING:
+    from src.config.providers import DisclosureFilter
+    from src.integrations.dart.client import DisclosureListing
 
 __all__ = [
     "DART_JOBS",
@@ -56,6 +65,7 @@ DISCLOSURE_WINDOW_SOURCE = DART_DISCLOSURE_WINDOWS_SOURCE
 _FACT_MAX_REQUESTS = 3
 _DIVIDEND_MAX_REQUESTS = 1
 _DISCLOSURE_WINDOW_MAX_REQUESTS = 10
+_OPEN_WINDOW_DRIFT_RETRIES: Final = 2
 _WINDOW_MONTHS = 3
 _KST = timedelta(hours=9)
 
@@ -303,7 +313,9 @@ class DartDisclosuresJob:
             w_start = date.fromisoformat(unit.payload["window_start"])
             w_end = date.fromisoformat(unit.payload["window_end"])
             disclosure_filter = disclosure_filter_for_code(unit.payload["detail_type"])
-            listing = ctx.collector.list_disclosure_window(w_start, w_end, disclosure_filter=disclosure_filter)
+            listing = _list_window(
+                ctx, unit, w_start, w_end, disclosure_filter, is_open=w_end >= today
+            )
             rows = list(listing.records)
             if w_end < today and listing.reported_total == 0:
                 raise PITDataError(
@@ -329,6 +341,39 @@ class DartDisclosuresJob:
 
     def health_check(self, ctx: JobContext) -> None:
         ctx.collector.health_check()
+
+
+def _list_window(
+    ctx: JobContext,
+    unit: JobUnit,
+    w_start: date,
+    w_end: date,
+    disclosure_filter: DisclosureFilter,
+    *,
+    is_open: bool,
+) -> DisclosureListing:
+    """Restart pagination when an open window grows mid-pass; closed windows stay strict."""
+    def call() -> DisclosureListing:
+        listing: DisclosureListing = ctx.collector.list_disclosure_window(
+            w_start, w_end, disclosure_filter=disclosure_filter
+        )
+        return listing
+
+    if not is_open:
+        return call()
+    attempts = 1 + _OPEN_WINDOW_DRIFT_RETRIES
+    for attempt in range(1, attempts):
+        try:
+            return call()
+        except DartPaginationDriftError as exc:
+            _LOG.warning(
+                "[DATA] job=dart_disclosures phase=open_window_drift unit=%s attempt=%d/%d error=%s",
+                unit.natural_key,
+                attempt,
+                attempts,
+                exc,
+            )
+    return call()
 
 
 def _identity_fiscal_period(item: Mapping[str, str]) -> str | None:
