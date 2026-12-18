@@ -282,7 +282,7 @@ def test_vendored_copy_hash_pinned() -> None:
     lines = path.read_text(encoding="utf-8").splitlines()
     assert lines[0] == "# canonical: krx-alpha/deploy/shared/host_broker_contract.py contract=v1"
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert digest == "77091836f6f3cc37da19a7fda1f061108eb66b6e049edbfb60736f60276d784a"
+    assert digest == "ccf9a2e9a44df5685007ba19d588c76a4cd0cdf28e4623665b8578bf1912bd3a"
 
 
 def test_contract_branches(tmp_path) -> None:

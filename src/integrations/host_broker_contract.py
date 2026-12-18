@@ -71,6 +71,7 @@ DEFAULT_RATES: Final[Mapping[tuple[str, str | None], float]] = MappingProxyType(
 _SCOPE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
 _SCHEMA_VERSION: Final[int] = 1
 _POLL_INTERVAL_SECONDS: Final[float] = 0.01
+MAX_REJECT_PENALTY_S: Final[float] = 2.0
 
 
 class HostBrokerDirNotSharedError(RuntimeError):
@@ -622,6 +623,84 @@ def _book_slot(
         os.close(fd)
 
 
+def penalize_admission_state(state_path: Path, seconds: float, clock: Callable[[], float]) -> float:
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("penalty seconds must be finite and non-negative")
+    if seconds == 0:
+        return 0.0
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(state_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            next_free = _read_next_free_locked(fd, state_path)
+            now = clock()
+            base = max(now, next_free)
+            target = now + seconds
+            if target <= base:
+                return 0.0
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, repr(target).encode("ascii"))
+            return target - base
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True)
+class RejectPenalty:
+    """Shared-ledger push after a vendor rate-limit reply; budget bounds one process's cumulative push."""
+
+    seconds: float
+    budget_seconds: float
+    budget_window_seconds: float
+
+    def __post_init__(self) -> None:
+        if not all(math.isfinite(v) for v in (self.seconds, self.budget_seconds, self.budget_window_seconds)):
+            raise ValueError("reject penalty values must be finite")
+        if not 0 < self.seconds <= MAX_REJECT_PENALTY_S:
+            raise ValueError("seconds must be in (0, MAX_REJECT_PENALTY_S]")
+        if self.seconds > self.budget_seconds:
+            raise ValueError("seconds must not exceed budget_seconds")
+        if not 0 < self.budget_seconds < self.budget_window_seconds:
+            raise ValueError("budget_seconds must be in (0, budget_window_seconds)")
+
+
+DEFAULT_REJECT_PENALTY: Final[RejectPenalty] = RejectPenalty(
+    seconds=0.3, budget_seconds=2.0, budget_window_seconds=10.0
+)
+
+
+class RejectPenaltyBudget:
+    """Rolling per-process cap on cumulative ledger extension applied by penalize calls."""
+
+    def __init__(self, policy: RejectPenalty, clock: Callable[[], float]) -> None:
+        self._policy = policy
+        self._clock = clock
+        self._entries: list[tuple[float, float]] = []
+        self._lock = threading.Lock()
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self._policy.budget_window_seconds
+        self._entries = [entry for entry in self._entries if entry[0] > cutoff]
+
+    def allowance(self) -> float:
+        with self._lock:
+            self._prune_locked(self._clock())
+            spent = sum(applied for _, applied in self._entries)
+            return max(0.0, min(self._policy.seconds, self._policy.budget_seconds - spent))
+
+    def charge(self, applied: float) -> None:
+        if applied <= 0:
+            return
+        with self._lock:
+            now = self._clock()
+            self._prune_locked(now)
+            self._entries.append((now, applied))
+
+
 class AsyncHostPacer:
     """Host-wide file-backed pacing bucket (asyncio surface)."""
 
@@ -634,6 +713,7 @@ class AsyncHostPacer:
         max_lead_seconds: float | None = None,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        reject_penalty: RejectPenalty = DEFAULT_REJECT_PENALTY,
     ) -> None:
         """Bind a C4 pacing file; raise ValueError on non-positive rate/period/lead."""
         if not math.isfinite(max_rate) or not math.isfinite(time_period) or max_rate <= 0 or time_period <= 0:
@@ -649,6 +729,7 @@ class AsyncHostPacer:
         self._max_lead_seconds = max_lead_seconds
         self._clock = clock
         self._sleep = sleep
+        self._penalty_budget = RejectPenaltyBudget(reject_penalty, clock)
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
 
@@ -695,6 +776,18 @@ class AsyncHostPacer:
         if delay > 0:
             await self._sleep(delay)
 
+    def penalize(self) -> float:
+        """Push this key's shared ledger forward after a vendor rate-limit reply.
+
+        Return seconds applied (0.0 when already queued past it or the budget is spent).
+        """
+        allowance = self._penalty_budget.allowance()
+        if allowance <= 0:
+            return 0.0
+        applied = penalize_admission_state(self._state_path, allowance, self._clock)
+        self._penalty_budget.charge(applied)
+        return applied
+
 
 class HostPacer:
     """Host-wide file-backed pacing bucket (blocking surface)."""
@@ -708,6 +801,7 @@ class HostPacer:
         max_lead_seconds: float | None = None,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
+        reject_penalty: RejectPenalty = DEFAULT_REJECT_PENALTY,
     ) -> None:
         """Bind a C4 pacing file; raise ValueError on non-positive rate/period/lead."""
         if not math.isfinite(max_rate) or not math.isfinite(time_period) or max_rate <= 0 or time_period <= 0:
@@ -723,6 +817,7 @@ class HostPacer:
         self._max_lead_seconds = max_lead_seconds
         self._clock = clock
         self._sleep = sleep
+        self._penalty_budget = RejectPenaltyBudget(reject_penalty, clock)
         self._lock = threading.Lock()
 
     def _book_unconditional(self) -> float:
@@ -750,12 +845,26 @@ class HostPacer:
         if delay > 0:
             self._sleep(delay)
 
+    def penalize(self) -> float:
+        """Push this key's shared ledger forward after a vendor rate-limit reply.
+
+        Return seconds applied (0.0 when already queued past it or the budget is spent).
+        """
+        allowance = self._penalty_budget.allowance()
+        if allowance <= 0:
+            return 0.0
+        applied = penalize_admission_state(self._state_path, allowance, self._clock)
+        self._penalty_budget.charge(applied)
+        return applied
+
 
 __all__ = [
     "CONTRACT_VERSION",
     "DEFAULT_RATES",
+    "DEFAULT_REJECT_PENALTY",
     "DEFAULT_UNKNOWN_EXPIRY_MAX_AGE_S",
     "HOST_ADMISSION_MARKER",
+    "MAX_REJECT_PENALTY_S",
     "MIN_ISSUE_INTERVAL_S",
     "VENDOR_IDS",
     "WILDCARD_SCOPE",
@@ -765,6 +874,8 @@ __all__ = [
     "HostPacer",
     "IssueThrottlePolicy",
     "IssuedToken",
+    "RejectPenalty",
+    "RejectPenaltyBudget",
     "TokenIssueThrottled",
     "TokenRecord",
     "TokenStore",
@@ -773,6 +884,7 @@ __all__ = [
     "admission_state_path",
     "credential_digest",
     "issue_guard_path",
+    "penalize_admission_state",
     "rate_for",
     "resolve_host_broker_dir",
     "token_record_path",
