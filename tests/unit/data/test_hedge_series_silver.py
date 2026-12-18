@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 
 import polars as pl
@@ -668,3 +669,213 @@ def test_packed_bronze_builds_identical_hedge_series(tmp_path: Path) -> None:
     ] == [
         (partition.path, partition.sha256) for partition in load_manifest(second.dataset_path).partitions
     ]
+
+
+def _broker_policy(**overrides: object) -> object:
+    from src.data.broker_seal_eligibility import BrokerSealPolicy
+
+    values: dict[str, object] = {
+        "index_codes": {"코스닥 150": "KQ150"},
+        "series_etfs": ("251340",),
+        "base_eq_min": 0.99,
+        "close_eq_min": 0.99,
+        "ohlc_eq_min": 0.99,
+        "volume_eq_min": 0.99,
+        "value_rel_p99_max": 0.01,
+        "index_abs_diff_max": 0.01,
+        "index_scale": Decimal("2"),
+        "min_evidence_sessions": 1,
+    }
+    values.update(overrides)
+    return BrokerSealPolicy.model_validate(values)
+
+
+def _broker_series(catalog_root: Path, payload_dir: Path, session: date, rows: list[dict[str, object]]) -> str:
+    from src.data.evidence_sources import DBSEC_SERIES_CHART_SOURCE
+
+    payload_dir.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"rows": rows}, sort_keys=True).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    payload_path = payload_dir / f"broker-{session.isoformat()}.json"
+    payload_path.write_bytes(raw)
+    seed_receipts(
+        ReceiptCatalog(catalog_root),
+        [
+            ReceiptIndexEntry(
+                source=DBSEC_SERIES_CHART_SOURCE,
+                natural_key=session.isoformat(),
+                as_of=session,
+                fiscal_period=None,
+                status=EvidenceStatus.SUCCESS,
+                content_hash=digest,
+                retrieved_at=datetime(2026, 3, 7, tzinfo=UTC),
+                payload_path=payload_path,
+            )
+        ],
+    )
+    return digest
+
+
+def _broker_grant(session: date, series_content_hash: str) -> object:
+    from src.data.broker_grant import BrokerGrant
+
+    return BrokerGrant(
+        session=session,
+        panel_path="unused-for-series",
+        panel_sha256="e" * 64,
+        series_content_hash=series_content_hash,
+        universe_carry_from=DAY1,
+        created_at="2026-03-05T16:00:00+09:00",
+    )
+
+
+def test_broker_grant_fills_session_without_krx_page(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_index_record(DAY1), _etf_record(DAY1)])
+    digest = _broker_series(
+        catalog_root,
+        _pages(tmp_path),
+        DAY2,
+        [
+            {"code": "KQ150", "Prpr": "1000.5"},
+            {"code": "251340", "Prpr": "5000"},
+        ],
+    )
+    result = materialize_hedge_series_silver(
+        catalog=ReceiptCatalog(catalog_root),
+        universe_root=silver_root,
+        silver_root=silver_root,
+        config=_config(),
+        broker_grant=_broker_grant(DAY2, digest),
+        broker_policy=_broker_policy(),
+    )
+    frame = _frame(result.dataset_path, DAY2)
+    assert frame["index_level"].to_list() == [500.25]
+    assert frame["inverse_close"].to_list() == [5000]
+    assert frame["source_hash"].to_list() == [digest]
+    assert _frame(result.dataset_path, DAY1)["source_hash"].to_list() != [digest]
+
+
+def test_krx_page_wins_over_broker_grant(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_index_record(DAY1), _etf_record(DAY1)])
+    krx_digest = _publish(catalog_root, _pages(tmp_path), DAY2, [_index_record(DAY2), _etf_record(DAY2)])
+    broker_digest = _broker_series(catalog_root, _pages(tmp_path), DAY2, [{"code": "KQ150", "Prpr": "2000"}])
+    result = materialize_hedge_series_silver(
+        catalog=ReceiptCatalog(catalog_root),
+        universe_root=silver_root,
+        silver_root=silver_root,
+        config=_config(),
+        broker_grant=_broker_grant(DAY2, broker_digest),
+        broker_policy=_broker_policy(),
+    )
+    frame = _frame(result.dataset_path, DAY2)
+    assert frame["source_hash"].to_list() == [krx_digest]
+    assert frame["index_level"].to_list() == [1000.5]
+
+
+def test_broker_grant_without_policy_fails_closed(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_index_record(DAY1), _etf_record(DAY1)])
+    digest = _broker_series(catalog_root, _pages(tmp_path), DAY2, [{"code": "KQ150", "Prpr": "2000"}])
+    with pytest.raises(PITDataError, match="seal policy"):
+        materialize_hedge_series_silver(
+            catalog=ReceiptCatalog(catalog_root),
+            universe_root=silver_root,
+            silver_root=silver_root,
+            config=_config(),
+            broker_grant=_broker_grant(DAY2, digest),
+        )
+
+
+def test_unconfigured_broker_index_fails_closed(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_index_record(DAY1), _etf_record(DAY1)])
+    digest = _broker_series(catalog_root, _pages(tmp_path), DAY2, [{"code": "KQ150", "Prpr": "2000"}])
+    with pytest.raises(PITDataError, match="not configured"):
+        materialize_hedge_series_silver(
+            catalog=ReceiptCatalog(catalog_root),
+            universe_root=silver_root,
+            silver_root=silver_root,
+            config=_config(),
+            broker_grant=_broker_grant(DAY2, digest),
+            broker_policy=_broker_policy(index_codes={}),
+        )
+
+
+def test_broker_series_hash_must_match_grant(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_index_record(DAY1), _etf_record(DAY1)])
+    _broker_series(catalog_root, _pages(tmp_path), DAY2, [{"code": "KQ150", "Prpr": "2000"}])
+    with pytest.raises(PITDataError, match="hash conflicts with grant"):
+        materialize_hedge_series_silver(
+            catalog=ReceiptCatalog(catalog_root),
+            universe_root=silver_root,
+            silver_root=silver_root,
+            config=_config(),
+            broker_grant=_broker_grant(DAY2, "f" * 64),
+            broker_policy=_broker_policy(),
+        )
+
+
+def test_broker_grant_on_pre_listing_session_keeps_inverse_null(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    digest = _broker_series(catalog_root, _pages(tmp_path), DAY1, [{"code": "KQ150", "Prpr": "2000"}])
+    _publish(catalog_root, _pages(tmp_path), DAY2, [_index_record(DAY2), _etf_record(DAY2)])
+    result = materialize_hedge_series_silver(
+        catalog=ReceiptCatalog(catalog_root),
+        universe_root=silver_root,
+        silver_root=silver_root,
+        config=_config(),
+        broker_grant=_broker_grant(DAY1, digest),
+        broker_policy=_broker_policy(),
+    )
+    assert _frame(result.dataset_path, DAY1)["inverse_close"].to_list() == [None]
+    assert _frame(result.dataset_path, DAY2)["inverse_close"].to_list() == [5000]
+
+
+def test_broker_grant_missing_etf_after_listing_fails_closed(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_index_record(DAY1), _etf_record(DAY1)])
+    digest = _broker_series(catalog_root, _pages(tmp_path), DAY2, [{"code": "KQ150", "Prpr": "2000"}])
+    with pytest.raises(PITDataError, match="ETF row is missing"):
+        materialize_hedge_series_silver(
+            catalog=ReceiptCatalog(catalog_root),
+            universe_root=silver_root,
+            silver_root=silver_root,
+            config=_config(),
+            broker_grant=_broker_grant(DAY2, digest),
+            broker_policy=_broker_policy(),
+        )
+
+
+def test_broker_grant_non_integral_inverse_fails_closed(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_index_record(DAY1), _etf_record(DAY1)])
+    digest = _broker_series(
+        catalog_root, _pages(tmp_path), DAY2, [{"code": "KQ150", "Prpr": "2000"}, {"code": "251340", "Prpr": "5000.5"}]
+    )
+    with pytest.raises(PITDataError, match="non-integral"):
+        materialize_hedge_series_silver(
+            catalog=ReceiptCatalog(catalog_root),
+            universe_root=silver_root,
+            silver_root=silver_root,
+            config=_config(),
+            broker_grant=_broker_grant(DAY2, digest),
+            broker_policy=_broker_policy(),
+        )
+
+
+def test_broker_grant_invalid_index_level_fails_closed(tmp_path: Path) -> None:
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_index_record(DAY1), _etf_record(DAY1)])
+    digest = _broker_series(catalog_root, _pages(tmp_path), DAY2, [{"code": "KQ150", "Prpr": "2000"}])
+    with pytest.raises(PITDataError, match="index level is invalid"):
+        materialize_hedge_series_silver(
+            catalog=ReceiptCatalog(catalog_root),
+            universe_root=silver_root,
+            silver_root=silver_root,
+            config=_config(),
+            broker_grant=_broker_grant(DAY2, digest),
+            broker_policy=_broker_policy(index_scale=Decimal("-1")),
+        )

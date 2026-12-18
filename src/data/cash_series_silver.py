@@ -17,6 +17,14 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from src.core.pit import PITDataError
 from src.core.time import KRX_TZ
+from src.data.broker_grant import (
+    BrokerGrant,
+    broker_price,
+    broker_series_prices,
+    broker_whole_int,
+    fallback_session,
+    with_grant_input,
+)
 from src.data.datasets import (
     DatasetIdentity,
     DatasetLayer,
@@ -150,6 +158,7 @@ def materialize_cash_series_silver(
     silver_root: Path,
     config: CashSeriesConfig,
     universe_dataset_id: str | None = None,
+    broker_grant: BrokerGrant | None = None,
 ) -> CashSeriesResult:
     """Publish Silver kind ``cash_series``: one row per certified session ≥ ``collection_start``.
 
@@ -168,24 +177,34 @@ def materialize_cash_series_silver(
         source=KRX_CASH_SERIES_SOURCE,
         natural_keys={session.isoformat() for session in sessions},
     )
+    broker_session = fallback_session(broker_grant, calendar=sessions, entries=entries)
     for session in sessions:
+        if session == broker_session:
+            continue
         entry = entries.get(session.isoformat())
         if entry is None or entry.status is not EvidenceStatus.SUCCESS:
             raise PITDataError(f"KRX cash series page is missing for {session}")
         if entry.as_of != session:
             raise PITDataError(f"KRX cash series catalog date conflicts for {session}")
 
-    source_hashes = [entries[session.isoformat()].content_hash for session in sessions]
+    source_hashes = [
+        broker_grant.series_content_hash
+        if broker_grant is not None and session == broker_session
+        else entries[session.isoformat()].content_hash
+        for session in sessions
+    ]
+    prices = broker_series_prices(catalog, grant=broker_grant) if broker_grant is not None and broker_session is not None else {}
     identity = DatasetIdentity(
         kind="cash_series",
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs={
-            "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
-            "bronze_cash": resolve_bronze_digest(
-                None, source_hashes, label="cash-series Bronze source"
-            ),
-        },
+        inputs=with_grant_input(
+            {
+                "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
+                "bronze_cash": resolve_bronze_digest(None, source_hashes, label="cash-series Bronze source"),
+            },
+            broker_grant,
+        ),
         params={
             "collection_start": config.collection_start.isoformat(),
             "ticker": config.ticker,
@@ -196,32 +215,38 @@ def materialize_cash_series_silver(
     partition_details: list[dict[str, object]] = []
     rows: list[dict[str, Any]] = []
     for position, session in enumerate(sessions, start=1):
-        entry = entries[session.isoformat()]
-        raw_records = _load_session_payload(entry, session)
-        etf_rows = [
-            r
-            for r in raw_records
-            if isinstance(r, dict)
-            and r.get("_endpoint") == "etf"
-            and str(r.get("ISU_CD") or "").strip() == config.ticker
-        ]
-        if len(etf_rows) != 1:
-            if len(etf_rows) > 1:
-                raise PITDataError(f"KRX cash series ETF row is duplicated for {session}")
-            raise PITDataError(f"KRX cash series ETF row is missing for {session}")
-        etf_record = etf_rows[0]
-        if _parse_bas_dd(etf_record.get("BAS_DD"), session=session) != session:
-            raise PITDataError(f"KRX cash series page date conflicts for {session}")
-        cash_close = _parse_int(etf_record, "TDD_CLSPRC", session=session)
-        if cash_close <= 0:
-            raise PITDataError(f"KRX cash series cash close is invalid for {session}")
+        if broker_grant is not None and session == broker_session:
+            cash_close = broker_whole_int(broker_price(prices, config.ticker, session=session), session=session)
+            source_hash = broker_grant.series_content_hash
+        else:
+            entry = entries[session.isoformat()]
+            source_hash = entry.content_hash
+            raw_records = _load_session_payload(entry, session)
+            etf_rows = [
+                r
+                for r in raw_records
+                if isinstance(r, dict)
+                and r.get("_endpoint") == "etf"
+                and str(r.get("ISU_CD") or "").strip() == config.ticker
+            ]
+            if len(etf_rows) != 1:
+                if len(etf_rows) > 1:
+                    raise PITDataError(f"KRX cash series ETF row is duplicated for {session}")
+                raise PITDataError(f"KRX cash series ETF row is missing for {session}")
+            etf_record = etf_rows[0]
+            if _parse_bas_dd(etf_record.get("BAS_DD"), session=session) != session:
+                raise PITDataError(f"KRX cash series page date conflicts for {session}")
+            cash_close = _parse_int(etf_record, "TDD_CLSPRC", session=session)
+            if cash_close <= 0:
+                raise PITDataError(f"KRX cash series cash close is invalid for {session}")
+
         available_at = datetime.combine(session, config.available_time, tzinfo=KRX_TZ)
         rows.append(
             {
                 "session": session,
                 "cash_close": cash_close,
                 "available_at": available_at,
-                "source_hash": entry.content_hash,
+                "source_hash": source_hash,
                 "policy_version": REVISION,
             }
         )
@@ -231,7 +256,7 @@ def materialize_cash_series_silver(
         partition_details.append(
             {
                 "session": session.isoformat(),
-                "source_hash": entry.content_hash,
+                "source_hash": source_hash,
                 "rows": 1,
             }
         )

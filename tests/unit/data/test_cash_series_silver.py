@@ -720,3 +720,93 @@ def test_packed_bronze_builds_identical_cash_series(tmp_path: Path) -> None:
     ] == [
         (partition.path, partition.sha256) for partition in load_manifest(second.dataset_path).partitions
     ]
+
+
+def test_broker_grant_fills_cash_session_without_krx_page(tmp_path: Path) -> None:
+    from src.data.broker_grant import BrokerGrant
+    from src.data.evidence_sources import DBSEC_SERIES_CHART_SOURCE
+
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_etf_record(DAY1)])
+    raw = json.dumps({"rows": [{"code": "153130", "Prpr": "106010"}]}, sort_keys=True).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    payload = _pages(tmp_path) / "broker-cash.json"
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes(raw)
+    seed_receipts(
+        ReceiptCatalog(catalog_root),
+        [
+            ReceiptIndexEntry(
+                source=DBSEC_SERIES_CHART_SOURCE,
+                natural_key=DAY2.isoformat(),
+                as_of=DAY2,
+                fiscal_period=None,
+                status=EvidenceStatus.SUCCESS,
+                content_hash=digest,
+                retrieved_at=datetime(2026, 3, 7, tzinfo=UTC),
+                payload_path=payload,
+            )
+        ],
+    )
+    grant = BrokerGrant(
+        session=DAY2,
+        panel_path="unused-for-series",
+        panel_sha256="e" * 64,
+        series_content_hash=digest,
+        universe_carry_from=DAY1,
+        created_at="2026-03-05T16:00:00+09:00",
+    )
+    result = materialize_cash_series_silver(
+        catalog=ReceiptCatalog(catalog_root),
+        universe_root=silver_root,
+        silver_root=silver_root,
+        config=_config(),
+        broker_grant=grant,
+    )
+    frame = _frame(result.dataset_path, DAY2)
+    assert frame["cash_close"].to_list() == [106010]
+    assert frame["source_hash"].to_list() == [digest]
+
+
+def test_broker_grant_missing_ticker_fails_closed(tmp_path: Path) -> None:
+    from src.data.broker_grant import BrokerGrant
+    from src.data.evidence_sources import DBSEC_SERIES_CHART_SOURCE
+
+    catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _pages(tmp_path), DAY1, [_etf_record(DAY1)])
+    raw = json.dumps({"rows": [{"code": "999999", "Prpr": "1"}]}, sort_keys=True).encode("utf-8")
+    payload = _pages(tmp_path) / "broker-cash.json"
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    seed_receipts(
+        ReceiptCatalog(catalog_root),
+        [
+            ReceiptIndexEntry(
+                source=DBSEC_SERIES_CHART_SOURCE,
+                natural_key=DAY2.isoformat(),
+                as_of=DAY2,
+                fiscal_period=None,
+                status=EvidenceStatus.SUCCESS,
+                content_hash=digest,
+                retrieved_at=datetime(2026, 3, 7, tzinfo=UTC),
+                payload_path=payload,
+            )
+        ],
+    )
+    grant = BrokerGrant(
+        session=DAY2,
+        panel_path="unused-for-series",
+        panel_sha256="e" * 64,
+        series_content_hash=digest,
+        universe_carry_from=DAY1,
+        created_at="2026-03-05T16:00:00+09:00",
+    )
+    with pytest.raises(PITDataError, match="missing for 153130"):
+        materialize_cash_series_silver(
+            catalog=ReceiptCatalog(catalog_root),
+            universe_root=silver_root,
+            silver_root=silver_root,
+            config=_config(),
+            broker_grant=grant,
+        )

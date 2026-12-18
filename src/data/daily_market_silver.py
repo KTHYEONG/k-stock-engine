@@ -16,6 +16,7 @@ import polars as pl
 
 from src.core.pit import PITDataError
 from src.core.time import KRX_TZ
+from src.data.broker_grant import BrokerGrant, fallback_session, with_grant_input
 from src.data.datasets import (
     DatasetIdentity,
     DatasetLayer,
@@ -248,6 +249,30 @@ def _reusable_daily_frames(
     return reused
 
 
+def _broker_panel_frame(grant: BrokerGrant, session: date) -> pl.DataFrame:
+    """Broker panel of the grant session, verified against the grant and restricted to the v2 contract."""
+    from src.data.broker_daily_panel import BROKER_PANEL_REVISION  # the panel module imports this one
+
+    path = Path(grant.panel_path)
+    try:
+        digest = file_sha256(path)
+        frame = pl.read_parquet(path)
+    except (OSError, pl.exceptions.PolarsError) as exc:
+        raise PITDataError(f"broker daily panel is unreadable for {session}") from exc
+    if digest != grant.panel_sha256:
+        raise PITDataError(f"broker daily panel hash mismatch for {session}")
+    if "source" not in frame.columns:
+        raise PITDataError(f"broker daily panel lacks the source column for {session}")
+    frame = frame.drop("source")
+    if dict(frame.schema) != _SCHEMA:
+        raise PITDataError(f"broker daily panel schema differs from daily market Silver for {session}")
+    if frame.height == 0 or set(frame.get_column("session").unique().to_list()) != {session}:
+        raise PITDataError(f"broker daily panel session conflicts for {session}")
+    if set(frame.get_column("policy_version").unique().to_list()) != {BROKER_PANEL_REVISION}:
+        raise PITDataError(f"broker daily panel is not {BROKER_PANEL_REVISION} for {session}")
+    return frame.sort(["session", "ticker"])
+
+
 def materialize_daily_market_silver(
     *,
     catalog: ReceiptCatalog,
@@ -257,6 +282,7 @@ def materialize_daily_market_silver(
     universe_dataset_id: str | None = None,
     bronze_daily_digest: str | None = None,
     reuse_from: Path | None = None,
+    broker_grant: BrokerGrant | None = None,
 ) -> DailyMarketSilverResult:
     """Publish the daily-market Silver; unchanged sessions may be copied from the dataset at reuse_from."""
 
@@ -274,26 +300,37 @@ def materialize_daily_market_silver(
         source="krx_daily_market",
         natural_keys={session.isoformat() for session in calendar},
     )
+    broker_session = fallback_session(broker_grant, calendar=calendar, entries=entries)
     for session in calendar:
+        if session == broker_session:
+            continue
         entry = entries.get(session.isoformat())
         if entry is None or entry.status is not EvidenceStatus.SUCCESS:
             raise PITDataError(f"KRX daily market page is missing for {session}")
         if entry.as_of != session:
             raise PITDataError(f"KRX daily market catalog date conflicts for {session}")
 
-    source_hashes = [entries[session.isoformat()].content_hash for session in calendar]
+    source_hashes = [
+        broker_grant.panel_sha256
+        if broker_grant is not None and session == broker_session
+        else entries[session.isoformat()].content_hash
+        for session in calendar
+    ]
     identity = DatasetIdentity(
         kind="daily_market",
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs={
-            "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
-            "bronze_daily": resolve_bronze_digest(
-                bronze_daily_digest,
-                source_hashes,
-                label="daily-market Bronze source",
-            ),
-        },
+        inputs=with_grant_input(
+            {
+                "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
+                "bronze_daily": resolve_bronze_digest(
+                    bronze_daily_digest,
+                    source_hashes,
+                    label="daily-market Bronze source",
+                ),
+            },
+            broker_grant,
+        ),
         params={
             "available_time": policy.available_time.isoformat(),
             "fluc_tolerance_pct": policy.fluc_tolerance_pct,
@@ -306,17 +343,29 @@ def materialize_daily_market_silver(
     invalid_rows = 0
     base_adjusted_rows = 0
     universe_shas = _universe_partition_shas(Path(universe_root), universe_dataset_id)
-    current_hashes = {session.isoformat(): entries[session.isoformat()].content_hash for session in calendar}
+    current_hashes = {
+        session.isoformat(): entries[session.isoformat()].content_hash
+        for session in calendar
+        if session != broker_session
+    }
     reusable = _reusable_daily_frames(
         reuse_from, current_hashes, universe_shas, dict(identity.params)
     )
     previous_closes: dict[str, int] = {}
     for position, session in enumerate(calendar, start=1):
-        entry = entries[session.isoformat()]
-        cached = reusable.get(session)
-        if cached is not None:
+        is_broker = session == broker_session
+        cached = None if is_broker else reusable.get(session)
+        source_hash = (
+            broker_grant.panel_sha256
+            if broker_grant is not None and is_broker
+            else entries[session.isoformat()].content_hash
+        )
+        if broker_grant is not None and is_broker:
+            frame = _broker_panel_frame(broker_grant, session)
+        elif cached is not None:
             frame = cached
         else:
+            entry = entries[session.isoformat()]
             records = _load_session_payload(entry, session)
             rows: list[dict[str, Any]] = []
             seen: set[str] = set()
@@ -413,7 +462,7 @@ def materialize_daily_market_silver(
         partition_details.append(
             {
                 "session": session.isoformat(),
-                "source_hash": entry.content_hash,
+                "source_hash": source_hash,
                 "universe_sha": universe_shas.get(session.isoformat()),
                 "rows": frame.height,
                 "tradable_rows": int(frame.filter(pl.col("price_state") == "tradable").height) if frame.height else 0,

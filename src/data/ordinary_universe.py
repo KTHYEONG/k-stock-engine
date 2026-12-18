@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
@@ -14,6 +14,7 @@ import polars as pl
 
 from src.core.pit import BronzeReceipt, EvidenceKind, PITDataError
 from src.core.time import KRX_TZ
+from src.data.broker_grant import BrokerGrant, grant_digest, with_grant_input
 from src.data.datasets import (
     DatasetIdentity,
     DatasetLayer,
@@ -22,6 +23,7 @@ from src.data.datasets import (
     load_manifest,
     publish_dataset,
 )
+from src.data.evidence_sources import DBSEC_TICKER_MASTER_SOURCE, KRX_SECURITY_MASTER_SOURCE
 from src.data.payload_store import read_payload
 from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
 
@@ -213,9 +215,16 @@ def catalog_master_receipts(
 
 
 def write_ordinary_universe_silver(
-    snapshots: Iterable[OrdinaryUniverseSnapshot], *, root: Path
+    snapshots: Iterable[OrdinaryUniverseSnapshot],
+    *,
+    root: Path,
+    broker_grant: BrokerGrant | None = None,
+    carried_session: date | None = None,
 ) -> Path:
-    """Publish ordered ordinary-universe snapshots through the dataset contract."""
+    """Publish ordered ordinary-universe snapshots through the dataset contract.
+
+    A carried session (broker-grant universe) is kept out of the Bronze digest and identified by the grant key.
+    """
 
     ordered = tuple(snapshots)
     if not ordered:
@@ -228,7 +237,8 @@ def write_ordinary_universe_silver(
         if previous_day is not None and snapshot.session <= previous_day:
             raise PITDataError("ordinary universe requires unique ascending dates")
         previous_day = snapshot.session
-        source_hashes.append(snapshot.source_hash)
+        if snapshot.session != carried_session:
+            source_hashes.append(snapshot.source_hash)
         relative_path = f"session={snapshot.session.isoformat()}/part.parquet"
         partitions[relative_path] = snapshot.rows.sort(["session", "instrument_id"])
         details.append(
@@ -243,7 +253,7 @@ def write_ordinary_universe_silver(
         kind="ordinary_universe",
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs={"bronze_master": dataset_digest(source_hashes)},
+        inputs=with_grant_input({"bronze_master": dataset_digest(source_hashes)}, broker_grant),
         params={
             "calendar_digest": hashlib.sha256(
                 "\n".join(snapshot.session.isoformat() for snapshot in ordered).encode("utf-8")
@@ -283,13 +293,99 @@ def catalog_master_sessions(catalog: ReceiptCatalog) -> tuple[date, ...]:
     return tuple(sorted(sessions))
 
 
-def materialize_ordinary_universe_from_catalog(
-    *, catalog: ReceiptCatalog, sessions: Iterable[date], silver_root: Path, reuse_from: Path | None = None
-) -> Path:
-    """Publish the ordinary-universe Silver; unchanged sessions may be copied from the dataset at reuse_from."""
+def with_broker_session(sessions: Iterable[date], broker_grant: BrokerGrant | None) -> tuple[date, ...]:
+    """Requested calendar with the grant session added when it is absent."""
+    calendar = set(sessions)
+    if broker_grant is not None:
+        calendar.add(broker_grant.session)
+    return tuple(sorted(calendar))
+
+
+def broker_carried_session(
+    catalog: ReceiptCatalog, *, sessions: Iterable[date], broker_grant: BrokerGrant | None
+) -> date | None:
+    """The grant session when it has no KRX security-master receipt, so its universe is carried forward."""
+    if broker_grant is None:
+        return None
     requested = tuple(sessions)
-    receipts = catalog_master_receipts(catalog, sessions=requested)
-    by_session = dict(zip(sorted(set(requested)), receipts, strict=True))
+    if broker_grant.session not in requested:
+        raise PITDataError("broker grant session is outside the universe calendar")
+    entry = catalog.latest(
+        source=KRX_SECURITY_MASTER_SOURCE, natural_keys={broker_grant.session.isoformat()}
+    ).get(broker_grant.session.isoformat())
+    if entry is not None and entry.status is EvidenceStatus.SUCCESS:
+        return None
+    return broker_grant.session
+
+
+def _broker_master_tickers(
+    catalog: ReceiptCatalog, *, session: date, market_names: Collection[str]
+) -> tuple[str, ...]:
+    """Equity tickers of the DB master page for one session, hash-verified and filtered by market name."""
+    from src.data.jobs.dbsec import dbsec_master_tickers
+
+    if not market_names:
+        raise PITDataError("broker grant universe requires DB equity market names")
+    iso = session.isoformat()
+    entry = catalog.latest(source=DBSEC_TICKER_MASTER_SOURCE, natural_keys={iso}).get(iso)
+    if entry is None or entry.status is not EvidenceStatus.SUCCESS:
+        raise PITDataError(f"missing DB ticker master for broker grant session {iso}")
+    try:
+        raw = read_payload(Path(entry.payload_path))
+    except (OSError, PITDataError) as exc:
+        raise PITDataError(f"DB ticker master payload is unreadable for {iso}") from exc
+    if hashlib.sha256(raw).hexdigest() != entry.content_hash:
+        raise PITDataError(f"DB ticker master hash mismatch for {iso}")
+    tickers = dbsec_master_tickers(raw, market_names=market_names)
+    if not tickers:
+        raise PITDataError(f"DB ticker master has no equity rows for {iso}")
+    return tickers
+
+
+def _carried_snapshot(
+    prior: OrdinaryUniverseSnapshot,
+    *,
+    broker_grant: BrokerGrant,
+    tickers: tuple[str, ...],
+) -> OrdinaryUniverseSnapshot:
+    """Eligible prior-session rows still listed on the DB master of the grant session."""
+    available_at = datetime.combine(broker_grant.session, time(15, 30), tzinfo=KRX_TZ)
+    allowed = frozenset(tickers)
+    digest = grant_digest(broker_grant)
+    rows = [
+        {
+            **row,
+            "session": broker_grant.session,
+            "available_at": available_at,
+            "source_hash": digest,
+            "policy_version": REVISION,
+        }
+        for row in prior.rows.iter_rows(named=True)
+        if row["eligible"] and row["ticker"] in allowed
+    ]
+    frame = pl.DataFrame(rows, schema=prior.rows.schema).sort("ticker")
+    return OrdinaryUniverseSnapshot(broker_grant.session, digest, frame)
+
+
+def materialize_ordinary_universe_from_catalog(
+    *,
+    catalog: ReceiptCatalog,
+    sessions: Iterable[date],
+    silver_root: Path,
+    reuse_from: Path | None = None,
+    broker_grant: BrokerGrant | None = None,
+    broker_market_names: Collection[str] = (),
+) -> Path:
+    """Publish the ordinary-universe Silver; unchanged sessions may be copied from the dataset at reuse_from.
+
+    With a broker grant whose session has no security-master receipt, that session is carried from the grant's
+    prior session restricted to the DB master tickers; new listings are therefore excluded for that session.
+    """
+    requested = tuple(sessions)
+    carried = broker_carried_session(catalog, sessions=requested, broker_grant=broker_grant)
+    master_sessions = tuple(session for session in requested if session != carried)
+    receipts = catalog_master_receipts(catalog, sessions=master_sessions)
+    by_session = dict(zip(sorted(set(master_sessions)), receipts, strict=True))
     current = {session: receipt.content_hash for session, receipt in by_session.items()}
     reused = _reusable_session_frames(reuse_from, current)
     ordered: list[OrdinaryUniverseSnapshot] = []
@@ -299,7 +395,16 @@ def materialize_ordinary_universe_from_catalog(
             ordered.append(OrdinaryUniverseSnapshot(session, current[session], frame))
         else:
             ordered.append(ordinary_universe_snapshot(by_session[session]))
-    return write_ordinary_universe_silver(ordered, root=silver_root)
+    if broker_grant is not None and carried is not None:
+        prior = next((snapshot for snapshot in ordered if snapshot.session == broker_grant.universe_carry_from), None)
+        if prior is None:
+            raise PITDataError(f"broker grant carry-from session has no security_master snapshot for {carried}")
+        tickers = _broker_master_tickers(catalog, session=broker_grant.session, market_names=broker_market_names)
+        ordered.append(_carried_snapshot(prior, broker_grant=broker_grant, tickers=tickers))
+        ordered.sort(key=lambda snapshot: snapshot.session)
+    return write_ordinary_universe_silver(
+        ordered, root=silver_root, broker_grant=broker_grant, carried_session=carried
+    )
 
 
 def _reusable_session_frames(reuse_from: Path | None, current: dict[date, str]) -> dict[date, pl.DataFrame]:

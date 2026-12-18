@@ -6,8 +6,9 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import polars as pl
+import pytest
 
-from src.core.pit import BronzeReceipt, EvidenceKind
+from src.core.pit import BronzeReceipt, EvidenceKind, PITDataError
 from src.data.datasets import load_manifest, verify_dataset
 from src.data.ordinary_universe import ordinary_universe_snapshot, write_ordinary_universe_silver
 from tests.fixtures import seed_receipts
@@ -522,3 +523,184 @@ def test_unreadable_prior_partition_falls_back_to_payload(tmp_path: Path, monkey
             catalog=catalog, sessions=days, silver_root=tmp_path / "silver-full"
         )
     )
+
+
+def _publish_master_records(bronze_root: Path, session: date, tickers: tuple[str, ...]) -> None:
+    import hashlib
+
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptIndexEntry
+    from tests.fixtures import seed_receipts
+
+    records = [
+        {
+            "ISU_SRT_CD": ticker, "ISU_CD": f"KR7{ticker}0001",
+            "KIND_STKCERT_TP_NM": "보통주", "SECUGRP_NM": "주권", "MKT_TP_NM": "KOSPI",
+        }
+        for ticker in tickers
+    ]
+    raw = json.dumps({"as_of": session.isoformat(), "records": records}, ensure_ascii=False).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    payload_path = bronze_root / "security_master" / digest / "payload.json"
+    payload_path.parent.mkdir(parents=True, exist_ok=True)
+    payload_path.write_bytes(raw)
+    seed_receipts(
+        ReceiptCatalog(bronze_root / "catalog"),
+        [ReceiptIndexEntry(
+            source="krx_security_master", natural_key=session.isoformat(), as_of=session,
+            fiscal_period=None, status=EvidenceStatus.SUCCESS, content_hash=digest,
+            retrieved_at=datetime(2025, 12, 31, 12, 0, tzinfo=UTC), payload_path=payload_path,
+        )],
+    )
+
+
+def test_broker_grant_carries_prior_universe_restricted_to_db_master(tmp_path: Path) -> None:
+    """Grant session without a KRX master keeps prior eligible rows still on the DB master only."""
+    import hashlib
+
+    from src.data.broker_grant import BrokerGrant, grant_digest
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptIndexEntry
+    from tests.fixtures import seed_receipts
+
+    day1, day2 = date(2026, 3, 4), date(2026, 3, 5)
+    bronze_root = tmp_path / "bronze"
+    _publish_master_records(bronze_root, day1, ("005930", "000660"))
+    db_raw = json.dumps({"rows": [
+        {"Iscd": "005930", "MrktClsName": "KOSPI"},
+        {"Iscd": "035720", "MrktClsName": "KOSPI"},
+        {"Iscd": "000660", "MrktClsName": "KOSDAQ"},
+    ]}).encode()
+    db_path = bronze_root / "dbsec_master" / "payload.json"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(db_raw)
+    seed_receipts(
+        ReceiptCatalog(bronze_root / "catalog"),
+        [ReceiptIndexEntry(
+            source="dbsec_ticker_master", natural_key=day2.isoformat(), as_of=day2,
+            fiscal_period=None, status=EvidenceStatus.SUCCESS,
+            content_hash=hashlib.sha256(db_raw).hexdigest(),
+            retrieved_at=datetime(2026, 3, 5, 9, 0, tzinfo=UTC), payload_path=db_path,
+        )],
+    )
+    grant = BrokerGrant(
+        session=day2, panel_path="unused", panel_sha256="a" * 64, series_content_hash="b" * 64,
+        universe_carry_from=day1, created_at="2026-03-05T16:00:00+09:00",
+    )
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze_root / "catalog"),
+        sessions=(day1, day2),
+        silver_root=tmp_path / "silver",
+        broker_grant=grant,
+        broker_market_names=("KOSPI",),
+    )
+    carried = pl.read_parquet(result / "session=2026-03-05" / "part.parquet")
+    assert carried["ticker"].to_list() == ["005930"]
+    assert carried["eligible"].to_list() == [True]
+    assert carried["source_hash"].to_list() == [grant_digest(grant)]
+    assert carried["session"].unique().to_list() == [day2]
+    assert pl.read_parquet(result / "session=2026-03-04" / "part.parquet")["ticker"].to_list() == ["000660", "005930"]
+
+
+def test_broker_grant_without_market_names_fails_closed(tmp_path: Path) -> None:
+    from src.data.broker_grant import BrokerGrant
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    day1, day2 = date(2026, 3, 4), date(2026, 3, 5)
+    _publish_master_records(tmp_path / "bronze", day1, ("005930",))
+    grant = BrokerGrant(
+        session=day2, panel_path="unused", panel_sha256="a" * 64, series_content_hash="b" * 64,
+        universe_carry_from=day1, created_at="2026-03-05T16:00:00+09:00",
+    )
+    with pytest.raises(PITDataError, match="market names"):
+        materialize_ordinary_universe_from_catalog(
+            catalog=ReceiptCatalog(tmp_path / "bronze" / "catalog"),
+            sessions=(day1, day2),
+            silver_root=tmp_path / "silver",
+            broker_grant=grant,
+        )
+
+
+def _carry_grant(session: date, carry_from: date) -> object:
+    from src.data.broker_grant import BrokerGrant
+
+    return BrokerGrant(
+        session=session, panel_path="unused", panel_sha256="a" * 64, series_content_hash="b" * 64,
+        universe_carry_from=carry_from, created_at="2026-03-05T16:00:00+09:00",
+    )
+
+
+def _carry_setup(tmp_path: Path, *, db_mutation: str | None = None) -> tuple[Path, object]:
+    import hashlib
+
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptIndexEntry
+    from tests.fixtures import seed_receipts
+
+    day1, day2 = date(2026, 3, 4), date(2026, 3, 5)
+    bronze_root = tmp_path / "bronze"
+    _publish_master_records(bronze_root, day1, ("005930",))
+    if db_mutation == "no_master":
+        return bronze_root, _carry_grant(day2, day1)
+    db_raw = json.dumps({"rows": [{"Iscd": "005930", "MrktClsName": "KOSDAQ"}]}).encode()
+    db_path = bronze_root / "dbsec_master" / "payload.json"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(db_raw)
+    seed_receipts(
+        ReceiptCatalog(bronze_root / "catalog"),
+        [ReceiptIndexEntry(
+            source="dbsec_ticker_master", natural_key=day2.isoformat(), as_of=day2,
+            fiscal_period=None, status=EvidenceStatus.SUCCESS,
+            content_hash=hashlib.sha256(db_raw).hexdigest(),
+            retrieved_at=datetime(2026, 3, 5, 9, 0, tzinfo=UTC), payload_path=db_path,
+        )],
+    )
+    if db_mutation == "unreadable":
+        db_path.unlink()
+    elif db_mutation == "tamper":
+        db_path.write_bytes(b"{}")
+    return bronze_root, _carry_grant(day2, day1)
+
+
+@pytest.mark.parametrize(
+    ("db_mutation", "market", "message"),
+    [
+        ("no_master", "KOSPI", "missing DB ticker master"),
+        ("unreadable", "KOSPI", "unreadable"),
+        ("tamper", "KOSPI", "hash mismatch"),
+        (None, "KOSPI", "no equity rows"),
+    ],
+)
+def test_broker_grant_universe_fails_closed_on_db_master(
+    tmp_path: Path, db_mutation: str | None, market: str, message: str
+) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze_root, grant = _carry_setup(tmp_path, db_mutation=db_mutation)
+    with pytest.raises(PITDataError, match=message):
+        materialize_ordinary_universe_from_catalog(
+            catalog=ReceiptCatalog(bronze_root / "catalog"),
+            sessions=(date(2026, 3, 4), date(2026, 3, 5)),
+            silver_root=tmp_path / "silver",
+            broker_grant=grant,  # type: ignore[arg-type]
+            broker_market_names=(market,),
+        )
+
+
+def test_broker_grant_outside_calendar_or_without_carry_source_fails_closed(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze_root, grant = _carry_setup(tmp_path)
+    catalog = ReceiptCatalog(bronze_root / "catalog")
+    with pytest.raises(PITDataError, match="outside the universe calendar"):
+        materialize_ordinary_universe_from_catalog(
+            catalog=catalog, sessions=(date(2026, 3, 4),), silver_root=tmp_path / "silver",
+            broker_grant=grant, broker_market_names=("KOSPI",),  # type: ignore[arg-type]
+        )
+    stale = _carry_grant(date(2026, 3, 5), date(2026, 3, 3))
+    with pytest.raises(PITDataError, match="carry-from"):
+        materialize_ordinary_universe_from_catalog(
+            catalog=catalog, sessions=(date(2026, 3, 4), date(2026, 3, 5)), silver_root=tmp_path / "silver",
+            broker_grant=stale, broker_market_names=("KOSPI",),  # type: ignore[arg-type]
+        )

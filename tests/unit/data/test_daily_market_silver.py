@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 
 import polars as pl
 import pytest
 
 from src.core.time import KRX_TZ
+from src.data.broker_grant import BrokerGrant
 from src.data.daily_market_silver import REVISION as DAILY_MARKET_SILVER_REVISION
 from src.data.daily_market_silver import DailyMarketSilverPolicy, materialize_daily_market_silver
 from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptIndexEntry
@@ -1016,3 +1017,170 @@ def test_malformed_or_partial_prior_dataset_falls_back_to_full_rebuild(
     monkeypatch.undo()
     assert calls == 1
     assert _daily_fingerprint(rebuilt.dataset_path) == expected
+
+
+def _broker_panel(
+    tmp_path: Path,
+    session: date,
+    *,
+    policy_version: str | None = None,
+    drop: str | None = None,
+) -> tuple[Path, str]:
+    from src.data.broker_daily_panel import BROKER_PANEL_REVISION
+    from src.data.datasets import file_sha256
+    from src.data.daily_market_silver import _SCHEMA
+
+    row: dict[str, object] = {
+        "session": session,
+        "instrument_id": "KRX:005930",
+        "ticker": "005930",
+        "market": "KOSPI",
+        "open": 10500,
+        "high": 11200,
+        "low": 10300,
+        "close": 11000,
+        "change": 1000,
+        "base_price": 10000,
+        "volume": 1000,
+        "trading_value": 11000000,
+        "market_cap": 660000000000,
+        "listed_shares": 60000000,
+        "fluc_rate": 10.0,
+        "price_state": "tradable",
+        "invalid_reason": None,
+        "available_at": datetime.combine(session, time(18, 0), tzinfo=KRX_TZ),
+        "source_hash": "c" * 64,
+        "policy_version": policy_version or BROKER_PANEL_REVISION,
+        "source": "broker",
+    }
+    schema: dict[str, object] = {**_SCHEMA, "source": pl.String}
+    if drop is not None:
+        schema.pop(drop)
+        row.pop(drop)
+    path = tmp_path / "panel" / f"session={session.isoformat()}" / "part.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame([row], schema=schema).write_parquet(path)  # type: ignore[arg-type]
+    return path, file_sha256(path)
+
+
+def _panel_grant(session: date, panel: Path, sha: str) -> BrokerGrant:
+    return BrokerGrant(
+        session=session,
+        panel_path=str(panel),
+        panel_sha256=sha,
+        series_content_hash="d" * 64,
+        universe_carry_from=DAY1,
+        created_at="2026-03-05T16:00:00+09:00",
+    )
+
+
+def test_broker_panel_fills_session_without_krx_page(tmp_path: Path) -> None:
+    from src.data.broker_daily_panel import BROKER_PANEL_REVISION
+
+    catalog, catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _payload_dir(tmp_path), DAY1, [_rec(DAY1)])
+    panel, sha = _broker_panel(tmp_path, DAY2)
+    result = materialize_daily_market_silver(
+        catalog=catalog,
+        universe_root=silver_root,
+        silver_root=silver_root,
+        broker_grant=_panel_grant(DAY2, panel, sha),
+    )
+    frame = _frame(result.dataset_path, DAY2)
+    assert "source" not in frame.columns
+    assert frame["ticker"].to_list() == ["005930"]
+    assert frame["close"].to_list() == [11000]
+    assert frame["source_hash"].to_list() == ["c" * 64]
+    assert frame["policy_version"].to_list() == [BROKER_PANEL_REVISION]
+    assert _frame(result.dataset_path, DAY1)["source_hash"].to_list() != ["c" * 64]
+
+
+def test_krx_page_wins_over_broker_grant(tmp_path: Path) -> None:
+    catalog, catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _payload_dir(tmp_path), DAY1, [_rec(DAY1)])
+    krx_digest = _publish(catalog_root, _payload_dir(tmp_path), DAY2, [_rec(DAY2)])
+    panel, sha = _broker_panel(tmp_path, DAY2)
+    result = materialize_daily_market_silver(
+        catalog=catalog,
+        universe_root=silver_root,
+        silver_root=silver_root,
+        broker_grant=_panel_grant(DAY2, panel, sha),
+    )
+    frame = _frame(result.dataset_path, DAY2)
+    assert frame["source_hash"].to_list() == [krx_digest]
+    assert "source" not in frame.columns
+    assert frame.height == 1
+
+
+def test_broker_panel_hash_mismatch_fails_closed(tmp_path: Path) -> None:
+    catalog, catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _payload_dir(tmp_path), DAY1, [_rec(DAY1)])
+    panel, _ = _broker_panel(tmp_path, DAY2)
+    with pytest.raises(PITDataError, match="hash mismatch"):
+        materialize_daily_market_silver(
+            catalog=catalog,
+            universe_root=silver_root,
+            silver_root=silver_root,
+            broker_grant=_panel_grant(DAY2, panel, "0" * 64),
+        )
+
+
+@pytest.mark.parametrize(
+    ("policy_version", "drop"),
+    [("broker-daily-market-shadow-v1", None), (None, "market_cap")],
+)
+def test_non_v2_or_drifted_panel_fails_closed(
+    tmp_path: Path, policy_version: str | None, drop: str | None
+) -> None:
+    catalog, catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _payload_dir(tmp_path), DAY1, [_rec(DAY1)])
+    panel, sha = _broker_panel(tmp_path, DAY2, policy_version=policy_version, drop=drop)
+    with pytest.raises(PITDataError, match="broker daily panel"):
+        materialize_daily_market_silver(
+            catalog=catalog,
+            universe_root=silver_root,
+            silver_root=silver_root,
+            broker_grant=_panel_grant(DAY2, panel, sha),
+        )
+
+
+def test_unreadable_broker_panel_fails_closed(tmp_path: Path) -> None:
+    catalog, catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _payload_dir(tmp_path), DAY1, [_rec(DAY1)])
+    with pytest.raises(PITDataError, match="unreadable"):
+        materialize_daily_market_silver(
+            catalog=catalog,
+            universe_root=silver_root,
+            silver_root=silver_root,
+            broker_grant=_panel_grant(DAY2, tmp_path / "absent.parquet", "0" * 64),
+        )
+
+
+def test_broker_panel_for_another_session_fails_closed(tmp_path: Path) -> None:
+    catalog, catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _payload_dir(tmp_path), DAY1, [_rec(DAY1)])
+    panel, sha = _broker_panel(tmp_path, DAY1)
+    with pytest.raises(PITDataError, match="session conflicts"):
+        materialize_daily_market_silver(
+            catalog=catalog,
+            universe_root=silver_root,
+            silver_root=silver_root,
+            broker_grant=_panel_grant(DAY2, panel, sha),
+        )
+
+
+def test_broker_panel_without_source_column_fails_closed(tmp_path: Path) -> None:
+    from src.data.datasets import file_sha256
+
+    catalog, catalog_root, silver_root = _setup(tmp_path, (DAY1, DAY2))
+    _publish(catalog_root, _payload_dir(tmp_path), DAY1, [_rec(DAY1)])
+    panel, _ = _broker_panel(tmp_path, DAY2)
+    pl.read_parquet(panel).drop("source").write_parquet(panel)
+    assert "source" not in pl.read_parquet(panel).columns
+    with pytest.raises(PITDataError, match="lacks the source column"):
+        materialize_daily_market_silver(
+            catalog=catalog,
+            universe_root=silver_root,
+            silver_root=silver_root,
+            broker_grant=_panel_grant(DAY2, panel, file_sha256(panel)),
+        )

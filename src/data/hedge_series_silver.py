@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -18,6 +19,15 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from src.core.pit import PITDataError
 from src.core.time import KRX_TZ
+from src.data.broker_grant import (
+    BrokerGrant,
+    broker_price,
+    broker_series_prices,
+    broker_whole_int,
+    fallback_session,
+    with_grant_input,
+)
+from src.data.broker_seal_eligibility import BrokerSealPolicy
 from src.data.datasets import (
     DatasetIdentity,
     DatasetLayer,
@@ -167,6 +177,24 @@ def _parse_bas_dd(value: Any, *, session: date) -> date:
         raise PITDataError(f"KRX hedge series record has invalid BAS_DD {value!r} for {session}") from exc
 
 
+def _broker_index_and_inverse(
+    *,
+    prices: Mapping[str, Mapping[str, Any]],
+    session: date,
+    config: HedgeSeriesConfig,
+    policy: BrokerSealPolicy,
+) -> tuple[float, Decimal | None]:
+    code = policy.index_codes.get(config.index_name)
+    if code is None:
+        raise PITDataError(f"broker index code is not configured for {config.index_name}")
+    index_level = float(broker_price(prices, code, session=session) / policy.index_scale)
+    if not math.isfinite(index_level) or index_level <= 0:
+        raise PITDataError(f"broker index level is invalid for {session}")
+    if config.inverse_ticker not in prices:
+        return index_level, None
+    return index_level, broker_price(prices, config.inverse_ticker, session=session)
+
+
 def materialize_hedge_series_silver(
     *,
     catalog: ReceiptCatalog,
@@ -174,6 +202,8 @@ def materialize_hedge_series_silver(
     silver_root: Path,
     config: HedgeSeriesConfig,
     universe_dataset_id: str | None = None,
+    broker_grant: BrokerGrant | None = None,
+    broker_policy: BrokerSealPolicy | None = None,
 ) -> HedgeSeriesResult:
     """Normalize one hash-verified KRX hedge page per certified session ≥ ``config.collection_start``
     and publish Silver kind ``hedge_series`` (``trend_series`` for ``krx_trend_series``,
@@ -200,14 +230,25 @@ def materialize_hedge_series_silver(
         source=config.source,
         natural_keys={session.isoformat() for session in sessions},
     )
+    broker_session = fallback_session(broker_grant, calendar=sessions, entries=entries)
+    if broker_session is not None and broker_policy is None:
+        raise PITDataError("broker grant for the hedge series requires the broker seal policy")
     for session in sessions:
+        if session == broker_session:
+            continue
         entry = entries.get(session.isoformat())
         if entry is None or entry.status is not EvidenceStatus.SUCCESS:
             raise PITDataError(f"KRX hedge series page is missing for {session}")
         if entry.as_of != session:
             raise PITDataError(f"KRX hedge series catalog date conflicts for {session}")
 
-    source_hashes = [entries[session.isoformat()].content_hash for session in sessions]
+    source_hashes = [
+        broker_grant.series_content_hash
+        if broker_grant is not None and session == broker_session
+        else entries[session.isoformat()].content_hash
+        for session in sessions
+    ]
+    prices = broker_series_prices(catalog, grant=broker_grant) if broker_grant is not None and broker_session is not None else {}
     params: dict[str, str] = {
         "collection_start": config.collection_start.isoformat(),
         "index_name": config.index_name,
@@ -223,12 +264,13 @@ def materialize_hedge_series_silver(
         kind=dataset_kind,
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs={
-            "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
-            "bronze_hedge": resolve_bronze_digest(
-                None, source_hashes, label="hedge-series Bronze source"
-            ),
-        },
+        inputs=with_grant_input(
+            {
+                "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
+                "bronze_hedge": resolve_bronze_digest(None, source_hashes, label="hedge-series Bronze source"),
+            },
+            broker_grant,
+        ),
         params=params,
     )
     partitions: dict[str, pl.DataFrame] = {}
@@ -236,35 +278,48 @@ def materialize_hedge_series_silver(
     listing_session: date | None = None
     rows: list[dict[str, Any]] = []
     for position, session in enumerate(sessions, start=1):
-        entry = entries[session.isoformat()]
-        raw_records = _load_session_payload(entry, session)
-        index_rows = [r for r in raw_records if isinstance(r, dict) and r.get("_endpoint") == "index"]
-        etf_rows = [r for r in raw_records if isinstance(r, dict) and r.get("_endpoint") == "etf"]
-        if len(index_rows) != 1:
-            raise PITDataError(f"KRX hedge series index row is missing or duplicated for {session}")
-        if len(etf_rows) > 1:
-            raise PITDataError(f"KRX hedge series ETF row is duplicated for {session}")
-        index_record = index_rows[0]
-        etf_record = etf_rows[0] if etf_rows else None
-        if _parse_bas_dd(index_record.get("BAS_DD"), session=session) != session:
-            raise PITDataError(f"KRX hedge series page date conflicts for {session}")
-        try:
-            index_level = float(str(index_record.get("CLSPRC_IDX")).replace(",", "").strip())
-        except (TypeError, ValueError) as exc:
-            raise PITDataError(f"KRX hedge series index level is invalid for {session}") from exc
-        if not math.isfinite(index_level) or index_level <= 0:
-            raise PITDataError(f"KRX hedge series index level is invalid for {session}")
-        inverse_close: int | None = None
-        if etf_record is not None:
-            if _parse_bas_dd(etf_record.get("BAS_DD"), session=session) != session:
-                raise PITDataError(f"KRX hedge series page date conflicts for {session}")
-            inverse_close = _parse_int(etf_record, "TDD_CLSPRC", session=session)
-            if inverse_close <= 0:
-                raise PITDataError(f"KRX hedge series inverse close is invalid for {session}")
-            if listing_session is None:
+        if session == broker_session and broker_grant is not None and broker_policy is not None:
+            index_level, broker_inverse = _broker_index_and_inverse(
+                prices=prices, session=session, config=config, policy=broker_policy
+            )
+            inverse_close: int | None = None if broker_inverse is None else broker_whole_int(broker_inverse, session=session)
+            source_hash = broker_grant.series_content_hash
+            if inverse_close is not None and listing_session is None:
                 listing_session = session
-        elif listing_session is not None:
-            raise PITDataError(f"KRX hedge series ETF row is missing for {session}")
+            elif inverse_close is None and listing_session is not None:
+                raise PITDataError(f"broker hedge series ETF row is missing for {session}")
+        else:
+            entry = entries[session.isoformat()]
+            source_hash = entry.content_hash
+            raw_records = _load_session_payload(entry, session)
+            index_rows = [r for r in raw_records if isinstance(r, dict) and r.get("_endpoint") == "index"]
+            etf_rows = [r for r in raw_records if isinstance(r, dict) and r.get("_endpoint") == "etf"]
+            if len(index_rows) != 1:
+                raise PITDataError(f"KRX hedge series index row is missing or duplicated for {session}")
+            if len(etf_rows) > 1:
+                raise PITDataError(f"KRX hedge series ETF row is duplicated for {session}")
+            index_record = index_rows[0]
+            etf_record = etf_rows[0] if etf_rows else None
+            if _parse_bas_dd(index_record.get("BAS_DD"), session=session) != session:
+                raise PITDataError(f"KRX hedge series page date conflicts for {session}")
+            try:
+                index_level = float(str(index_record.get("CLSPRC_IDX")).replace(",", "").strip())
+            except (TypeError, ValueError) as exc:
+                raise PITDataError(f"KRX hedge series index level is invalid for {session}") from exc
+            if not math.isfinite(index_level) or index_level <= 0:
+                raise PITDataError(f"KRX hedge series index level is invalid for {session}")
+            inverse_close = None
+            if etf_record is not None:
+                if _parse_bas_dd(etf_record.get("BAS_DD"), session=session) != session:
+                    raise PITDataError(f"KRX hedge series page date conflicts for {session}")
+                inverse_close = _parse_int(etf_record, "TDD_CLSPRC", session=session)
+                if inverse_close <= 0:
+                    raise PITDataError(f"KRX hedge series inverse close is invalid for {session}")
+                if listing_session is None:
+                    listing_session = session
+            elif listing_session is not None:
+                raise PITDataError(f"KRX hedge series ETF row is missing for {session}")
+
         available_at = datetime.combine(session, config.available_time, tzinfo=KRX_TZ)
         rows.append(
             {
@@ -272,7 +327,7 @@ def materialize_hedge_series_silver(
                 "index_level": index_level,
                 "inverse_close": inverse_close,
                 "available_at": available_at,
-                "source_hash": entry.content_hash,
+                "source_hash": source_hash,
                 "policy_version": REVISION,
             }
         )
@@ -282,7 +337,7 @@ def materialize_hedge_series_silver(
         partition_details.append(
             {
                 "session": session.isoformat(),
-                "source_hash": entry.content_hash,
+                "source_hash": source_hash,
                 "rows": 1,
             }
         )

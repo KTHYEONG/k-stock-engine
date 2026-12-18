@@ -2733,3 +2733,87 @@ def test_peak_rss_label_reads_own_hwm_or_reports_na(tmp_path: Path) -> None:
     (tmp_path / "self" / "status").write_text("VmHWM:\t  2048 kB\nVmRSS:\t  1024 kB\n", encoding="utf-8")
     assert peak_rss_label(proc_root=tmp_path) == "2"
     assert peak_rss_label(proc_root=tmp_path / "missing") == "na"
+
+
+def test_broker_grant_identity_tracks_unresolved_krx_page(tmp_path: Path) -> None:
+    """A grant adds one identity key while its KRX daily page is absent and drops it once the page arrives."""
+    import src.data.pipeline_graph as graph_module
+    from src.data.broker_grant import BrokerGrant, write_broker_grant
+    from src.data.datasets import dataset_id_for
+
+    ctx = _fixture_context(tmp_path)
+    last, prior = SESSIONS[-1], SESSIONS[-2]
+    universe_id = graph_module._build_ordinary_universe(ctx, {}).dataset_id
+    ctx.registry.register("ordinary_universe", universe_id)
+    base = dataset_id_for(graph_module._preview_cash_series(ctx))
+
+    ctx.catalog.delete_receipts(source="krx_daily_market")
+    cash_hash = ctx.catalog.latest(
+        source="krx_cash_series", natural_keys={last.isoformat()}
+    )[last.isoformat()].content_hash
+    write_broker_grant(
+        BrokerGrant(
+            session=last,
+            panel_path=str(tmp_path / "panel.parquet"),
+            panel_sha256="0" * 64,
+            series_content_hash=cash_hash,
+            universe_carry_from=prior,
+            created_at="2026-03-05T16:00:00+09:00",
+        ),
+        state_root=ctx.runtime.workspace.state_root,
+    )
+    granted = dataset_id_for(graph_module._preview_cash_series(ctx))
+    assert granted != base
+    granted_universe = graph_module._build_ordinary_universe(ctx, {})
+    assert granted_universe.dataset_id == dataset_id_for(graph_module._preview_ordinary_universe(ctx))
+    granted_hedge = graph_module._build_hedge_series(ctx, {"ordinary_universe": universe_id})
+    assert granted_hedge.dataset_id == dataset_id_for(graph_module._preview_hedge_series(ctx))
+
+    daily_payload = ctx.runtime.workspace.bronze_root / "catalog-payloads" / f"daily-{last.isoformat()}.json"
+    _publish_catalog_entry(
+        ctx.catalog,
+        source="krx_daily_market",
+        key=last.isoformat(),
+        as_of=last,
+        payload_path=daily_payload,
+        retrieved_at=datetime(2025, 12, 31, 12, 0, tzinfo=UTC),
+    )
+    assert dataset_id_for(graph_module._preview_cash_series(ctx)) == base
+
+
+def test_broker_session_series_identity_follows_grant_series_hash(tmp_path: Path) -> None:
+    """With the KRX cash page absent, the grant session contributes the grant's series hash to the identity."""
+    import src.data.pipeline_graph as graph_module
+    from src.data.broker_grant import BrokerGrant, write_broker_grant
+    from src.data.datasets import dataset_id_for
+
+    ctx = _fixture_context(tmp_path)
+    last, prior = SESSIONS[-1], SESSIONS[-2]
+    universe_id = graph_module._build_ordinary_universe(ctx, {}).dataset_id
+    ctx.registry.register("ordinary_universe", universe_id)
+    bronze_root = ctx.runtime.workspace.bronze_root
+    ctx.catalog.delete_receipts(source="krx_daily_market")
+    ctx.catalog.delete_receipts(source="krx_cash_series")
+    for session in SESSIONS[:-1]:
+        _seed_series_receipt(
+            ctx.catalog, bronze_root, source="krx_cash_series", prefix="cash",
+            payload=_cash_series_payload(session), session=session,
+            retrieved_at=datetime(2025, 12, 31, 12, 0, tzinfo=UTC),
+        )
+    state_root = ctx.runtime.workspace.state_root
+    identities: list[str] = []
+    for series_hash in ("1" * 64, "2" * 64):
+        grant_path = write_broker_grant(
+            BrokerGrant(
+                session=last,
+                panel_path=str(tmp_path / "panel.parquet"),
+                panel_sha256="0" * 64,
+                series_content_hash=series_hash,
+                universe_carry_from=prior,
+                created_at="2026-03-05T16:00:00+09:00",
+            ),
+            state_root=state_root,
+        )
+        identities.append(dataset_id_for(graph_module._preview_cash_series(ctx)))
+        grant_path.unlink()
+    assert identities[0] != identities[1]
