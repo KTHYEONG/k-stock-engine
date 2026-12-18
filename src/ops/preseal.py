@@ -198,11 +198,20 @@ def _metrics(result: CheckResult) -> dict[str, str]:
     return {result.check: result.verdict, **timing}
 
 
-def _record(root: Path, outcome: str, today: date, moment: datetime, reason: str, metrics: Mapping[str, str]) -> None:
+def _record(
+    root: Path,
+    outcome: str,
+    today: date,
+    moment: datetime,
+    reason: str,
+    metrics: Mapping[str, str],
+    phase: str | None = None,
+) -> None:
     from src.ops.run_outcome import record_run_outcome
 
     record_run_outcome(
-        root / "ops" / "events", _EVENT_JOB, outcome, run_date=today, now=moment, reason=reason, metrics=metrics
+        root / "ops" / "events", _EVENT_JOB, outcome, run_date=today, now=moment, reason=reason, metrics=metrics,
+        phase=phase,
     )
 
 
@@ -244,9 +253,8 @@ def preseal_check(data_root: Path, *, today: date, now: datetime) -> int:
 
     def _mark_running(check: str) -> None:
         # A kill before the final event leaves this as the day's last event, naming the check that was running.
-        _record(root, "DEGRADED", today, moment, f"incomplete:running_{check}", {})
+        _record(root, "DEGRADED", today, moment, f"incomplete:running_{check}", {}, phase="progress")
 
-    _record(root, "DEGRADED", today, moment, "incomplete:starting", {})
     results = [context]
     for check, run in (
         (_KIND, lambda: check_kind_consistency(runtime.workspace.bronze_root)),

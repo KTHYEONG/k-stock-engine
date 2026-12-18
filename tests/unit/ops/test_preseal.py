@@ -364,11 +364,12 @@ def test_incomplete_event_names_running_check(monkeypatch: pytest.MonkeyPatch, t
     monkeypatch.setattr(preseal, "check_flow_freshness", _killed)
     with pytest.raises(SystemExit):
         preseal.preseal_check(tmp_path, today=TODAY, now=MORNING_LOOK)
-    assert [(row["outcome"], row["reason"]) for row in _event_rows(tmp_path)] == [
-        ("DEGRADED", "incomplete:starting"),
+    rows = _event_rows(tmp_path)
+    assert [(row["outcome"], row["reason"]) for row in rows] == [
         ("DEGRADED", "incomplete:running_KIND_CONSISTENCY"),
         ("DEGRADED", "incomplete:running_FLOW_FRESHNESS"),
     ]
+    assert [row.get("phase") for row in rows] == ["progress", "progress"]
 
 
 def test_final_event_supersedes_incomplete(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -378,13 +379,14 @@ def test_final_event_supersedes_incomplete(monkeypatch: pytest.MonkeyPatch, tmp_
     assert preseal.preseal_check(tmp_path, today=TODAY, now=MORNING_LOOK) == 0
     rows = _event_rows(tmp_path)
     assert [row["reason"] for row in rows[:-1]] == [
-        "incomplete:starting",
         "incomplete:running_KIND_CONSISTENCY",
         "incomplete:running_FLOW_FRESHNESS",
         "incomplete:running_KIND_RELAY_AGE",
     ]
     last = rows[-1]
     assert (last["outcome"], last["reason"]) == ("OK", "")
+    assert "phase" not in last
+    assert all(row.get("phase") == "progress" for row in rows[:-1])
     metrics = last["metrics"]
     assert isinstance(metrics, dict)
     for check in ("KIND_CONSISTENCY", "FLOW_FRESHNESS", "KIND_RELAY_AGE"):

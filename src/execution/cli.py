@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 if TYPE_CHECKING:
     from src.execution.auction_capture import AuctionRow, CaptureBatch
     from src.integrations.kis.client import KisCredentials
+    from src.ops.job_runtime import JobTerminated
 
 __all__ = ["main"]
 
@@ -318,10 +319,18 @@ def _run_auction_open(args: argparse.Namespace) -> _AuctionMetrics:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one execution command with a JSON-line envelope."""
     from src.core.pit import PITDataError
+    from src.ops.job_runtime import JobTerminated, configure_job_logging, install_termination_handler
 
+    configure_job_logging()
     args = _build_parser().parse_args(argv)
     if getattr(args, "events_root", None) is not None:
-        return _scheduled_capture(args)
+        install_termination_handler()
+        try:
+            return _scheduled_capture(args)
+        except JobTerminated as exc:
+            _LOG.error("[EXEC] stage=auction_open status=TERMINATED signal=%s", exc.signal_name)
+            _record_terminated(args, exc)
+            return 128 + exc.signum
     try:
         if args.command == "auction-open":
             _emit(_run_auction_open(args))
@@ -455,6 +464,18 @@ def _run_rehearse(args: argparse.Namespace) -> Mapping[str, object]:
         "reconciled": report.reconciled,
         "position_mismatches": list(report.position_mismatches),
     }
+
+
+def _record_terminated(args: argparse.Namespace, exc: JobTerminated) -> None:
+    from src.core.time import KRX_TZ
+    from src.ops.run_outcome import record_run_outcome
+
+    try:
+        record_run_outcome(args.events_root, "auction_open", "DEGRADED", run_date=_today(),
+                           now=datetime.now(KRX_TZ), reason=f"terminated:{exc.signal_name}")
+    except Exception as record_exc:
+        _LOG.error("[EXEC] stage=auction_open status=record_failed error=%s", type(record_exc).__name__,
+                   exc_info=record_exc)
 
 
 def _scheduled_capture(args: argparse.Namespace) -> int:

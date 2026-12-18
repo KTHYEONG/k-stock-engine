@@ -15,7 +15,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from src.config.secrets import read_secret
@@ -30,6 +30,7 @@ from src.ops.guards import (
     require_headroom,
     trading_day,
 )
+from src.ops.job_runtime import JobTerminated, configure_job_logging, install_termination_handler
 from src.ops.run_outcome import record_run_outcome
 
 if TYPE_CHECKING:
@@ -2275,13 +2276,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Dispatch one scheduled operations command; returns the process exit code."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    args = _parse_args(argv)
-    data_root = Path(args.data_root) if args.data_root is not None else _default_data_root()
-    today = date.fromisoformat(args.date) if args.date else datetime.now(KRX_TZ).date()
-    moment = datetime.now(KRX_TZ)
+_TERMINATION_JOBS: Final[Mapping[str, str]] = MappingProxyType({
+    "collect-eve": "collect_eve", "collect-dbsec": "collect_dbsec", "collect-close": "collect_close",
+    "morning": "morning", "morning-late": MORNING_LATE_JOB, "prebuild": PREBUILD_JOB,
+    "preseal": "preseal", "backup": "backup", "backup-gc": "backup-gc",
+})
+
+
+def _dispatch(args: argparse.Namespace, data_root: Path, today: date, moment: datetime) -> int:
     if args.command == "collect-eve":
         return collect_eve(data_root, today=today, now=moment)
     if args.command == "collect-dbsec":
@@ -2314,6 +2316,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "alert-drain":
         return alert_drain(data_root, now=moment)
     raise SystemExit(f"unknown command {args.command}")  # pragma: no cover - argparse rejects unknown commands
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Dispatch one scheduled operations command; returns the process exit code."""
+    configure_job_logging()
+    install_termination_handler()
+    args = _parse_args(argv)
+    data_root = Path(args.data_root) if args.data_root is not None else _default_data_root()
+    today = date.fromisoformat(args.date) if args.date else datetime.now(KRX_TZ).date()
+    moment = datetime.now(KRX_TZ)
+    try:
+        return _dispatch(args, data_root, today, moment)
+    except JobTerminated as exc:
+        _LOG.error("[SYS] command=%s status=TERMINATED signal=%s", args.command, exc.signal_name)
+        job = _TERMINATION_JOBS.get(args.command)
+        if job is not None:
+            try:
+                _record(data_root, job, "DEGRADED", today, datetime.now(KRX_TZ),
+                        reason=f"terminated:{exc.signal_name}")
+            except Exception as record_exc:
+                _LOG.error("[SYS] command=%s status=record_failed error=%s", args.command,
+                           type(record_exc).__name__, exc_info=record_exc)
+        return 128 + exc.signum
 
 
 if __name__ == "__main__":  # pragma: no cover - entrypoint glue

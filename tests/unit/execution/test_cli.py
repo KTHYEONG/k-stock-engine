@@ -763,3 +763,58 @@ def test_empty_universe_is_skipped(tmp_path, monkeypatch):  # type: ignore[no-un
     rc, _events, outcomes = _scheduled_run(tmp_path, monkeypatch, _full_result(symbols=0))
     assert rc == 0
     assert outcomes == {"auction_open": "SKIPPED"}
+
+
+def test_scheduled_capture_terminated_records_event(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    import signal
+
+    import src.execution.cli as cli
+    from src.ops.job_runtime import JobTerminated
+    from src.ops.run_outcome import load_latest_run_event
+
+    day = date(2026, 10, 2)
+    monkeypatch.setattr(cli, "_today", lambda: day)
+    monkeypatch.setattr(cli, "_scheduled_capture", lambda args: (_ for _ in ()).throw(JobTerminated(signal.SIGTERM)))
+    monkeypatch.setattr("src.ops.job_runtime.install_termination_handler", lambda: None)
+    events = tmp_path / "events"
+    rc = cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
+                   "--out", str(tmp_path / "out"), "--events-root", str(events)])
+    assert rc == 143
+    event = load_latest_run_event(events, day, "auction_open")
+    assert event is not None
+    assert (event["outcome"], event["reason"]) == ("DEGRADED", "terminated:SIGTERM")
+
+
+def test_execution_main_configures_logging(monkeypatch, tmp_path):  # type: ignore[no-untyped-def]
+    import src.execution.cli as cli
+
+    calls: list[str] = []
+    monkeypatch.setattr("src.ops.job_runtime.configure_job_logging", lambda: calls.append("configured"))
+    monkeypatch.setattr("src.ops.job_runtime.install_termination_handler", lambda: None)
+    monkeypatch.setattr(cli, "_scheduled_capture", lambda args: 0)
+    cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
+              "--out", str(tmp_path / "out"), "--events-root", str(tmp_path / "events")])
+    assert calls == ["configured"]
+    monkeypatch.setattr(cli, "_run_auction_open", lambda args: {"symbols": 0})
+    cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
+              "--out", str(tmp_path / "out")])
+    assert calls == ["configured", "configured"]
+
+
+def test_scheduled_terminated_record_failure_is_logged(tmp_path, monkeypatch, caplog):  # type: ignore[no-untyped-def]
+    import signal
+
+    import src.execution.cli as cli
+    from src.ops.job_runtime import JobTerminated
+
+    def _broken(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise OSError("events disk gone")
+
+    monkeypatch.setattr(cli, "_scheduled_capture", lambda args: (_ for _ in ()).throw(JobTerminated(signal.SIGTERM)))
+    monkeypatch.setattr("src.ops.run_outcome.record_run_outcome", _broken)
+    monkeypatch.setattr("src.ops.job_runtime.install_termination_handler", lambda: None)
+    with caplog.at_level("ERROR"):
+        rc = cli.main(["auction-open", "--decisions-dir", str(tmp_path), "--shadow-dir", str(tmp_path),
+                       "--out", str(tmp_path / "out"), "--events-root", str(tmp_path / "events")])
+    assert rc == 143
+    assert any("record_failed" in record.getMessage() for record in caplog.records)

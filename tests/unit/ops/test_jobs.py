@@ -4439,3 +4439,72 @@ def test_poll_krx_once_collects_only_failing_steps(tmp_path: Path, monkeypatch: 
     failures: list[CollectionStepReport] = []
     assert jobs._poll_krx_once(tmp_path, DAY, _morning_now(), failures=failures) is True
     assert failures == [failing]
+
+
+def test_terminated_job_records_degraded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import signal as _signal
+
+    from src.ops import jobs
+    from src.ops.job_runtime import JobTerminated
+    from src.ops.run_outcome import load_latest_run_event
+
+    def _killed(*_args: object, **_kwargs: object) -> int:
+        raise JobTerminated(_signal.SIGTERM)
+
+    monkeypatch.setattr(jobs, "_dispatch", _killed)
+    monkeypatch.setattr(jobs, "install_termination_handler", lambda: None)
+    rc = jobs.main(["--data-root", str(tmp_path), "--date", "2026-10-08", "morning"])
+    assert rc == 143
+    event = load_latest_run_event(tmp_path / "ops" / "events", date(2026, 10, 8), "morning")
+    assert event is not None
+    assert (event["outcome"], event["reason"]) == ("DEGRADED", "terminated:SIGTERM")
+
+
+def test_terminated_unmapped_command_only_exits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import signal as _signal
+
+    from src.ops import jobs
+    from src.ops.job_runtime import JobTerminated
+
+    def _killed(*_args: object, **_kwargs: object) -> int:
+        raise JobTerminated(_signal.SIGTERM)
+
+    monkeypatch.setattr(jobs, "_dispatch", _killed)
+    monkeypatch.setattr(jobs, "install_termination_handler", lambda: None)
+    assert jobs.main(["--data-root", str(tmp_path), "--date", "2026-10-08", "audit"]) == 143
+    assert not (tmp_path / "ops" / "events").exists()
+
+
+def test_terminated_record_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                caplog: pytest.LogCaptureFixture) -> None:
+    import signal as _signal
+
+    from src.ops import jobs
+    from src.ops.job_runtime import JobTerminated
+
+    def _killed(*_args: object, **_kwargs: object) -> int:
+        raise JobTerminated(_signal.SIGTERM)
+
+    def _broken(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(jobs, "_dispatch", _killed)
+    monkeypatch.setattr(jobs, "_record", _broken)
+    monkeypatch.setattr(jobs, "install_termination_handler", lambda: None)
+    with caplog.at_level(logging.ERROR):
+        rc = jobs.main(["--data-root", str(tmp_path), "--date", "2026-10-08", "morning"])
+    assert rc == 143
+    assert any(record.levelno == logging.ERROR and "record_failed" in record.getMessage() for record in caplog.records)
+
+
+def test_main_configures_level_in_format(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from src.ops import jobs
+    from src.ops.job_runtime import JOB_LOG_FORMAT
+
+    seen: list[str] = []
+    monkeypatch.setattr(jobs, "configure_job_logging", lambda: seen.append("configured"))
+    monkeypatch.setattr(jobs, "install_termination_handler", lambda: None)
+    monkeypatch.setattr(jobs, "_dispatch", lambda *_a, **_k: 0)
+    assert jobs.main(["--data-root", str(tmp_path), "--date", "2026-10-08", "audit"]) == 0
+    assert seen == ["configured"]
+    assert "%(levelname)s" in JOB_LOG_FORMAT
