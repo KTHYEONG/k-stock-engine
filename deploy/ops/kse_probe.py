@@ -44,12 +44,58 @@ FACTS = os.environ.get("KSE_PROBE_FACTS", "/host/facts.tar")
 LINES = []
 
 
-def a1_verdict(fresh: bool, issues: list[str], known: set[str], criticals: int, undelivered: int, outbox: int) -> str:
-    if not fresh or criticals > 0 or undelivered > 0 or outbox > 0:
+def a1_verdict(
+    fresh: bool,
+    issues: list[str],
+    known: set[str],
+    criticals: int,
+    undelivered: int,
+    outbox: int,
+    explained: frozenset[str] = frozenset(),
+    explained_criticals: int = 0,
+) -> str:
+    if not fresh or undelivered > 0 or outbox > 0:
         return "FAIL"
+    if criticals - explained_criticals > 0:
+        return "FAIL"
+    if criticals > 0:
+        return "WARN"
     if not issues or set(issues) <= known:
         return "PASS"
     return "WARN"
+
+
+def r2_status(event: dict[str, Any] | None) -> str:
+    if event is None:
+        return "FAIL"
+    if event["outcome"] == "SKIPPED" and event["reason"] in ("non_regular_open", "empty_universe"):
+        return "PASS"
+    m = event["metrics"]
+    ok = (
+        event["outcome"] == "OK"
+        and m.get("slots_captured") == m.get("slots_expected")
+        and not m.get("failed")
+        and m.get("persist_error") is None
+    )
+    if not ok:
+        return "FAIL"
+    return "PASS" if len(m.get("unresolved", [])) == 0 else "WARN"
+
+
+def unit_result_bad(result: str) -> bool:
+    return result not in ("success", "", "exec-condition")
+
+
+def split_stale(units: list[str], changed: dict[str, int | None], since_epoch: float) -> tuple[list[str], list[str]]:
+    current: list[str] = []
+    stale: list[str] = []
+    for unit in units:
+        ts = changed.get(unit)
+        if isinstance(ts, int) and ts < since_epoch:
+            stale.append(unit)
+        else:
+            current.append(unit)
+    return current, stale
 
 
 def audit_running(unit: list[str]) -> bool:
@@ -207,26 +253,18 @@ if WIN in ("OPEN", "EOD"):
         a = last(D, "auction_open")
         if a is None:
             out("R2", "FAIL", reason="no_event")
-        elif (
-            a["outcome"] == "SKIPPED" and a["reason"] == "non_regular_open"
-        ):  # shifted-open day (e.g. CSAT 10:00): the job skips by design
-            out("R2", "PASS", outcome="SKIPPED", reason="non_regular_open", ts=a["ts"][11:19])
+        elif a["outcome"] == "SKIPPED" and a["reason"] in ("non_regular_open", "empty_universe"):
+            out("R2", "PASS", outcome="SKIPPED", reason=a["reason"], ts=a["ts"][11:19])
         else:
             m = a["metrics"]
             n = m.get("symbols", 0) or 0
             un = len(m.get("unresolved", []))
-            ok = (
-                a["outcome"] == "OK"
-                and m.get("slots_captured") == m.get("slots_expected")
-                and not m.get("failed")
-                and m.get("persist_error") is None
-            )
-            st = "FAIL" if not ok else ("PASS" if un == 0 else "WARN")
             out(
                 "R2",
-                st,
+                r2_status(a),
                 outcome=a["outcome"],
                 reason=a["reason"] or "-",
+                mode=m.get("mode", "-"),
                 slots=f"{m.get('slots_captured')}/{m.get('slots_expected')}",
                 symbols=n,
                 expected_rows=m.get("expected_rows"),
@@ -813,6 +851,10 @@ issues = [i["key"] for i in hb.get("open_issues", [])]
 criticals = len(hb.get("critical_incidents") or [])
 undelivered = _count(hb.get("undelivered_alerts"))
 outbox = _count(F["outbox"])
+snap_mo = last(hb.get("snapshot_date"), "morning") if hb.get("snapshot_date") else None
+nd = snap_mo is not None and snap_mo["outcome"] == "NO_DECISION"
+explained = frozenset({"morning", "auction_open", "decision"}) if nd else frozenset()
+explained_crit = sum(1 for k in (hb.get("critical_incidents") or []) if nd and k == "no_seal")
 if WIN == "EOD":
     if NOW.time() < dt.time(21, 42):
         out("A1", "UNKNOWN", reason="before_21:42")
@@ -823,7 +865,7 @@ if WIN == "EOD":
         fresh = hb.get("snapshot_date") == str(D) and fin is not None and fin.time() >= dt.time(21, 40)
         out(
             "A1",
-            a1_verdict(fresh, issues, known, criticals, undelivered, outbox),
+            a1_verdict(fresh, issues, known, criticals, undelivered, outbox, explained, explained_crit),
             snapshot=hb.get("snapshot_date"),
             finished=str(hb.get("finished_at"))[11:19],
             severity=hb.get("severity"),
@@ -831,12 +873,15 @@ if WIN == "EOD":
             critical=criticals,
             undelivered=hb.get("undelivered_alerts"),
             outbox=F["outbox"],
+            explained_by="NO_DECISION" if nd else "-",
         )
 else:
     age = round((NOW - fin).total_seconds() / 3600, 1) if fin else None
     out(
         "A1",
-        a1_verdict(age is not None and age <= 26, issues, known, criticals, undelivered, outbox),
+        a1_verdict(
+            age is not None and age <= 26, issues, known, criticals, undelivered, outbox, explained, explained_crit
+        ),
         snapshot=hb.get("snapshot_date"),
         age_h=age,
         severity=hb.get("severity"),
@@ -844,6 +889,7 @@ else:
         critical=criticals,
         undelivered=hb.get("undelivered_alerts"),
         outbox=F["outbox"],
+        explained_by="NO_DECISION" if nd else "-",
     )
 since_day = {"OPEN": P or str(D), "EOD": str(D), "MORNING": CD or str(D)}.get(WIN, str(D - dt.timedelta(days=3)))
 silent = [
@@ -853,7 +899,7 @@ silent = [
     for e in {x["job"]: x for x in EV[d]}.values()
     if e["outcome"] == "DEGRADED"
     and (
-        e["reason"].startswith(("optional:", "incomplete:", "reconcile:"))
+        e["reason"].startswith(("optional:", "incomplete:", "reconcile:", "collect_only:"))
         or e["reason"] in ("late_seal", "flag_cache_warm_failed")
     )
 ]
@@ -861,8 +907,13 @@ out("A2", "WARN" if silent else "PASS", silent_degraded_exit0=silent or "-", not
 stale_ok = (
     {"kse-morning-late.service"} if mo is not None and mo["outcome"] == "OK" else set()
 )  # failed state of a late seal is a leftover once today's seal is OK
-failed_now = [u for u in F["failed"] if u not in stale_ok]
-fails = [u for u, v in F["units"].items() if v and v[0] not in ("success", "") and f"kse-{u}.service" not in stale_ok]
+since_epoch = dt.datetime.combine(dt.date.fromisoformat(since_day), dt.time(0), tzinfo=NOW.tzinfo).timestamp()
+failed_now, stale_failed = split_stale(
+    [u for u in F["failed"] if u not in stale_ok], F.get("changed", {}), since_epoch
+)
+bad = [u for u, v in F["units"].items() if v and unit_result_bad(v[0]) and f"kse-{u}.service" not in stale_ok]
+fails_svc, stale_bad = split_stale([f"kse-{u}.service" for u in bad], F.get("changed", {}), since_epoch)
+fails = [s.removeprefix("kse-").removesuffix(".service") for s in fails_svc]
 _repo_units = sorted(
     __import__("pathlib").Path(REPO, "deploy/systemd").glob("kse-*")
 )  # expected counts follow the repo, not literals
@@ -880,6 +931,7 @@ out(
     timers=f"{F['timers']}/{want_timers}",
     failed=failed_now or "-",
     ignored_stale=sorted(set(F["failed"]) & stale_ok) or "-",
+    stale_failed=sorted(set(stale_failed) | set(stale_bad)) or "-",
     bad_result=fails or "-",
     unit_files=f"{len(F['unit_files'])}/{want_units}",
     kse_collect=F["kse_collect"],

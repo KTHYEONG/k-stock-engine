@@ -99,6 +99,17 @@ F["failed"] = [
     for l in sh("systemctl", "--user", "--failed", "--no-legend", "--plain").splitlines()
     if l.strip().startswith("kse-")
 ]
+
+
+def changed_epoch(unit: str) -> int | None:
+    out = sh("systemctl", "--user", "show", "--timestamp=unix", "-p", "StateChangeTimestamp", "--value", unit)
+    m = re.fullmatch(r"@(\d+)", out.strip())
+    return int(m.group(1)) if m else None
+
+
+F["changed"] = {
+    name: changed_epoch(name) for name in sorted({f"kse-{u}.service" for u in units} | set(F["failed"]))
+}
 ud = H / ".config/systemd/user"
 F["unit_files"] = {
     p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:16] for p in sorted(ud.glob("kse-*")) if p.is_file()

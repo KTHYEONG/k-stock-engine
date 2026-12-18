@@ -488,3 +488,43 @@ def test_budget_text_carries_phase_timings_and_unknown_seal(tmp_path: Path, monk
     assert "build_s=900.0s" in text
     assert "shadow_s=12.5s" in text
     assert "seal time unknown" in text
+
+
+def _record_collect_only_day(root: Path, auction_outcome: str, reason: str, metrics: dict[str, object]) -> None:
+    events = root / "ops" / "events"
+    for job in EXPECTED_JOBS:
+        if job == "morning":
+            record_run_outcome(events, job, "NO_DECISION", run_date=DAY, now=_morning())
+        elif job == "auction_open":
+            record_run_outcome(events, job, auction_outcome, run_date=DAY, now=_morning(), reason=reason, metrics=metrics)
+        else:
+            record_run_outcome(events, job, "OK", run_date=DAY, now=_morning())
+
+
+def test_audit_collect_only_ok_is_not_an_issue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(audit_mod, "trading_day", lambda day: True)
+    monkeypatch.setattr("src.research.operate.read_chain", lambda path: ())
+    _record_collect_only_day(
+        tmp_path, "OK", "collect_only:no_decision",
+        {"mode": "collect_only", "slots_captured": 5, "slots_expected": 5, "failed": {}, "persist_error": None,
+         "unresolved": []},
+    )
+    _write_status(tmp_path)
+    heartbeat = run_daily_audit(tmp_path, today=DAY, now=_morning())
+    keys = {item["key"] for item in heartbeat["open_issues"]}
+    assert {"morning", "decision"} <= keys
+    assert "auction_open" not in keys
+
+
+def test_audit_collect_only_degraded_is_an_issue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(audit_mod, "trading_day", lambda day: True)
+    monkeypatch.setattr("src.research.operate.read_chain", lambda path: ())
+    _record_collect_only_day(
+        tmp_path, "DEGRADED", "collect_only:no_decision,slots_incomplete",
+        {"mode": "collect_only", "slots_captured": 4, "slots_expected": 5, "failed": {}, "persist_error": None,
+         "unresolved": []},
+    )
+    _write_status(tmp_path)
+    heartbeat = run_daily_audit(tmp_path, today=DAY, now=_morning())
+    texts = [item["text"] for item in heartbeat["open_issues"] if item["key"] == "auction_open"]
+    assert any("auction_open ended DEGRADED" in text for text in texts)

@@ -1209,3 +1209,81 @@ def test_b3_want_none_fails() -> None:
     b3_fresh = _b3_fresh()
     fresh = dt.datetime(2026, 12, 14, 3, 0, tzinfo=dt.timezone(dt.timedelta(hours=9)))
     assert b3_fresh(fresh, None, _B3_FIN, _B3_OK_STATUS, {"scanned": 15, "stored": 0}) is None
+
+
+def _probe_fn(name: str):
+    from typing import Any
+
+    tree = ast.parse(PROBE.read_text(encoding="utf-8"), filename=str(PROBE))
+    fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    namespace: dict[str, object] = {"Any": Any}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(PROBE), "exec"), namespace)  # noqa: S102
+    return namespace[name]
+
+
+_NO_DECISION = frozenset({"morning", "auction_open", "decision"})
+
+
+def test_a1_no_decision_critical_is_warn() -> None:
+    verdict = _probe_fn("a1_verdict")
+    assert verdict(True, ["morning", "auction_open", "decision"], {"bronze_loose"}, 1, 0, 0, _NO_DECISION, 1) == "WARN"
+
+
+def test_a1_unexplained_critical_still_fails() -> None:
+    verdict = _probe_fn("a1_verdict")
+    assert verdict(True, [], {"bronze_loose"}, 2, 0, 0, _NO_DECISION, 1) == "FAIL"
+
+
+def test_a1_undelivered_beats_explanation() -> None:
+    verdict = _probe_fn("a1_verdict")
+    assert verdict(True, [], {"bronze_loose"}, 1, 1, 0, _NO_DECISION, 1) == "FAIL"
+
+
+def test_r2_collect_only_ok_passes() -> None:
+    r2_status = _probe_fn("r2_status")
+    event = {
+        "outcome": "OK",
+        "reason": "collect_only:no_decision",
+        "metrics": {"mode": "collect_only", "slots_captured": 5, "slots_expected": 5, "failed": {},
+                    "persist_error": None, "unresolved": []},
+    }
+    assert r2_status(event) == "PASS"
+
+
+def test_r2_collect_only_incomplete_fails() -> None:
+    r2_status = _probe_fn("r2_status")
+    event = {
+        "outcome": "DEGRADED",
+        "reason": "collect_only:no_decision,slots_incomplete",
+        "metrics": {"mode": "collect_only", "slots_captured": 4, "slots_expected": 5, "failed": {},
+                    "persist_error": None, "unresolved": []},
+    }
+    assert r2_status(event) == "FAIL"
+
+
+def test_r2_missing_event_fails() -> None:
+    assert _probe_fn("r2_status")(None) == "FAIL"
+
+
+def test_r2_empty_universe_passes() -> None:
+    assert _probe_fn("r2_status")({"outcome": "SKIPPED", "reason": "empty_universe", "metrics": {}}) == "PASS"
+
+
+def test_h1_exec_condition_is_not_bad() -> None:
+    unit_result_bad = _probe_fn("unit_result_bad")
+    assert unit_result_bad("exec-condition") is False
+    assert unit_result_bad("success") is False
+    assert unit_result_bad("exit-code") is True
+
+
+def test_h1_split_stale() -> None:
+    split_stale = _probe_fn("split_stale")
+    changed = {"a": 100, "b": 300, "c": None}
+    current, stale = split_stale(["a", "b", "c"], changed, 200.0)
+    assert current == ["b", "c"]
+    assert stale == ["a"]
+
+
+def test_a2_lists_collect_only() -> None:
+    text = PROBE.read_text(encoding="utf-8")
+    assert '"reconcile:", "collect_only:"' in text
