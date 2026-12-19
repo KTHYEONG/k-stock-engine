@@ -93,7 +93,7 @@ slot = 5
 project = "kse"
 purpose = "kse slot-5 REST windows (checklist K3)"
 channel = "rest"
-windows = ["08:39-09:03", "18:30-20:45"]
+windows = ["08:39-09:06", "18:30-20:45"]
 
 [[assignment]]
 slot = 1
