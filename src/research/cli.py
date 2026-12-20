@@ -574,7 +574,12 @@ def _run_decide(args: argparse.Namespace, *, resolved: Any | None = None) -> Map
         current = final
         del group_panel
     for decision in prepared:
-        record = seal(Path(args.decisions_dir), decision)
+        deadline = getattr(args, "decision_deadline", None)
+        clock = getattr(args, "decision_clock", None)
+        if deadline is not None and decision.execution_session == deadline.date():
+            record = seal(Path(args.decisions_dir), decision, deadline=deadline, now=clock)
+        else:
+            record = seal(Path(args.decisions_dir), decision)
         if record.data_session not in existing:
             sealed.append(record.data_session.isoformat())
     save_state(Path(args.state), current)

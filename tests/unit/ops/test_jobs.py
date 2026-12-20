@@ -83,6 +83,18 @@ def _research_context_stub(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(research_cli, "_decide_context", lambda args, tail: SimpleNamespace(stub=True))
 
 
+_REAL_ISOLATED_KRX_POLL = jobs._isolated_krx_poll
+
+
+@pytest.fixture(autouse=True)
+def _krx_child_boundary_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    def poll(root, session, decision_time, _deadline, *, timeout, failures):
+        assert timeout > 0
+        return jobs._poll_krx_once(root, session, decision_time, failures=failures)
+
+    monkeypatch.setattr(jobs, "_isolated_krx_poll", poll)
+
+
 def test_holiday_is_clean_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _trading(monkeypatch, False)
     calls: list[str] = []
@@ -416,7 +428,7 @@ def test_krx_never_arrives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     calls: list[str] = []
     _morning_stubs(monkeypatch, calls, datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: calls.append("poll") or False)
-    clock = _Clock(datetime(2026, 10, 8, 8, 54, tzinfo=KRX_TZ))
+    clock = _Clock(datetime(2026, 10, 8, 8, 38, tzinfo=KRX_TZ))
     assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     assert "decide" not in calls
     assert "shadow" not in calls
@@ -950,6 +962,7 @@ def test_morning_poll_failure_and_missing_seal(tmp_path: Path, monkeypatch: pyte
     assert clock.sleeps
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
     monkeypatch.setattr(jobs, "_sealed_at_for", lambda *a: None)
+    clock = _Clock(_morning_now())
     assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 1
     assert "shadow" not in calls
     assert "do-not-persist" not in (tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text()
@@ -2231,7 +2244,7 @@ def test_morning_build_never_reads_dbsec_sources(tmp_path: Path, monkeypatch: py
     _stage_dbsec_session(bronze, date(2026, 10, 7), _RECONCILE_TICKERS)
     monkeypatch.setattr(jobs, "_previous_session", lambda day: date(2026, 10, 7))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
-    clock = _Clock(datetime(2026, 10, 8, 8, 54, tzinfo=KRX_TZ))
+    clock = _Clock(datetime(2026, 10, 8, 8, 38, tzinfo=KRX_TZ))
 
     def _forbidden(*args: object, **kwargs: object) -> object:
         raise AssertionError("morning must not read DBSEC evidence")
@@ -2543,7 +2556,7 @@ def test_earlier_poll_error_then_clean_absence(tmp_path: Path, monkeypatch: pyte
         return False
 
     monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
-    clock = _Clock(datetime(2026, 10, 8, 8, 54, tzinfo=KRX_TZ))
+    clock = _Clock(datetime(2026, 10, 8, 8, 38, tzinfo=KRX_TZ))
     assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert event["reason"] == "krx_absent_at_deadline"
@@ -2551,16 +2564,17 @@ def test_earlier_poll_error_then_clean_absence(tmp_path: Path, monkeypatch: pyte
     assert event["metrics"]["last_poll_error"] == "RuntimeError"
 
 
-def test_post_deadline_start_does_not_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("hour", "minute", "reason"), [(8, 40, "krx_absent_at_deadline"), (9, 0, "decision_deadline")])
+def test_post_cutoff_start_does_not_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hour, minute, reason) -> None:
     from src.ops.jobs import morning
 
     _morning_stubs(monkeypatch, [], datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
     spy: list[str] = []
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: spy.append("poll") or False)
-    clock = _Clock(datetime(2026, 10, 8, 9, 0, tzinfo=KRX_TZ))
+    clock = _Clock(datetime(2026, 10, 8, hour, minute, tzinfo=KRX_TZ))
     assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
-    assert event["reason"] == "krx_absent_at_deadline"
+    assert event["reason"] == reason
     assert event["metrics"]["polls"] == 0
     assert spy == []
 
@@ -2653,11 +2667,11 @@ def test_non_trading_day_takes_no_lock(tmp_path: Path, monkeypatch: pytest.Monke
 def test_morning_late_seals_when_nothing_sealed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning_late
 
-    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 58, tzinfo=KRX_TZ))
+    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 33, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: calls.append("poll") or True)
     monkeypatch.setattr(jobs, "_import_kind_relay", lambda *a, **k: calls.append("relay") or [])
     jobs._record(tmp_path, "morning", "NO_DECISION", DAY, _morning_now(), reason="krx_absent_at_deadline")
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
     assert calls == ["poll", "relay", "build", "decide", "shadow"]
     events = [json.loads(line) for line in (tmp_path / "ops/events/2026-10/2026-10-08.jsonl").read_text().splitlines()]
@@ -2666,17 +2680,17 @@ def test_morning_late_seals_when_nothing_sealed(tmp_path: Path, monkeypatch: pyt
     assert event["job"] == "morning_late"
     assert (event["outcome"], event["reason"]) == ("DEGRADED", "late_seal")
     assert event["metrics"]["late"] is True
-    assert event["metrics"]["sealed_before_open"] is False
-    assert event["metrics"]["sealed_at"] == "2026-10-08T10:58:00+09:00"
+    assert event["metrics"]["sealed_before_open"] is True
+    assert event["metrics"]["sealed_at"] == "2026-10-08T08:33:00+09:00"
     assert event["metrics"]["rerun_of"] == "NO_DECISION"
 
 
 def test_morning_late_sealed_before_open_still_late_seal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning_late
 
-    _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 58, tzinfo=KRX_TZ))
+    _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 33, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
-    now = datetime(2026, 10, 8, 8, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("DEGRADED", "late_seal")
@@ -2686,9 +2700,9 @@ def test_morning_late_sealed_before_open_still_late_seal(tmp_path: Path, monkeyp
 def test_morning_late_never_records_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning_late
 
-    _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 58, tzinfo=KRX_TZ))
+    _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 33, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
     events = (tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text()
     assert '"morning_late"' in events
@@ -2721,15 +2735,17 @@ def test_morning_late_refuses_while_morning_holds_lock(tmp_path: Path, monkeypat
     assert (event["outcome"], event["reason"]) == ("DEGRADED", "morning_lock_held")
 
 
-def test_morning_late_ignores_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_morning_late_respects_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning_late
 
     _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 58, tzinfo=KRX_TZ))
     seen: list[str] = []
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: seen.append("poll") or True)
     now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
-    assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
-    assert seen == ["poll"]
+    assert morning_late(tmp_path, today=DAY, now=lambda: now) == jobs.DEFERRED_EXIT
+    event = json.loads((tmp_path / "ops/events/2026-10/2026-10-08.jsonl").read_text())
+    assert (event["outcome"], event["reason"]) == ("NO_DECISION", "decision_deadline")
+    assert seen == []
 
 
 def test_morning_late_krx_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2737,7 +2753,7 @@ def test_morning_late_krx_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     calls = _late_stubs(monkeypatch, None)
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("NO_DECISION", "krx_absent_late")
@@ -2752,7 +2768,7 @@ def test_morning_late_poll_exception_mapping(
 
     _late_stubs(monkeypatch, None)
     monkeypatch.setattr(jobs, "_poll_krx_once", _raiser(error))
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 1
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == (outcome, type(error).__name__)
@@ -2765,7 +2781,7 @@ def test_morning_late_build_structural_failure(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
     monkeypatch.setattr(jobs, "_build_all", _raiser(PITDataError("cash missing")))
     monkeypatch.setattr(jobs, "_shadow_phase", _raiser(AssertionError("shadow must not run")))
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 1
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("NO_DECISION", "PITDataError")
@@ -2780,7 +2796,7 @@ def test_morning_late_stale_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
     freshness = (FlowFreshness(date(2026, 10, 7), 10, 9, 1, 1, 0.1),)
     monkeypatch.setattr(jobs, "_decide_phase", _raiser(StaleInvestorFlowError(freshness)))
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 1
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("NO_DECISION", "stale_investor_flow")
@@ -2789,10 +2805,10 @@ def test_morning_late_stale_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 def test_morning_late_shadow_failure_after_seal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning_late
 
-    _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 58, tzinfo=KRX_TZ))
+    _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 33, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
     monkeypatch.setattr(jobs, "_shadow_phase", _raiser(PITDataError("shadow changed")))
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 1
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("DEGRADED", "PITDataError")
@@ -2801,9 +2817,9 @@ def test_morning_late_shadow_failure_after_seal(tmp_path: Path, monkeypatch: pyt
 def test_morning_late_no_backdating_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning_late
 
-    _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 50, tzinfo=KRX_TZ))
+    _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 1
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("DEGRADED", "sealed_at_before_start")
@@ -2850,9 +2866,9 @@ def test_morning_late_headroom_refused_releases_lock(tmp_path: Path, monkeypatch
 def test_morning_late_second_invocation_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning_late
 
-    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 58, tzinfo=KRX_TZ))
+    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 33, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
     first = len(calls)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
@@ -2870,7 +2886,7 @@ def test_morning_late_generic_seal_error_is_degraded(tmp_path: Path, monkeypatch
     _late_stubs(monkeypatch, None)
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
     monkeypatch.setattr(jobs, "_build_all", _raiser(RuntimeError("scorer missing")))
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 1
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("DEGRADED", "RuntimeError")
@@ -2881,7 +2897,7 @@ def test_morning_late_missing_seal_after_decide(tmp_path: Path, monkeypatch: pyt
 
     _late_stubs(monkeypatch, None)
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 1
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("NO_DECISION", "PITDataError")
@@ -2920,10 +2936,10 @@ def test_morning_late_rerun_of_read_error_still_seals(tmp_path: Path, monkeypatc
     from src.ops import run_outcome
     from src.ops.jobs import morning_late
 
-    _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 58, tzinfo=KRX_TZ))
+    _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 33, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
     monkeypatch.setattr(run_outcome, "load_run_outcomes", _raiser(OSError("unreadable")))
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("DEGRADED", "late_seal")
@@ -3107,15 +3123,15 @@ def test_morning_late_new_seal_resolves_once_and_rerun_stays_silent(
 ) -> None:
     from src.ops.jobs import morning_late
 
-    _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 58, tzinfo=KRX_TZ))
+    _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 33, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: True)
     _open_seal_incidents(tmp_path, "no_seal")
     sender = _AlertRecorder()
     _alert_sender(monkeypatch, sender)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
     assert [body.splitlines()[-1] for _, body in sender.calls] == [
-        "해소 근거: 10:58 장전 결정 봉인 완료(morning_late)",
+        "해소 근거: 08:33 장전 결정 봉인 완료(morning_late)",
     ]
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
     assert len(sender.calls) == 1
@@ -3787,7 +3803,7 @@ def _resolve_once_stubs(monkeypatch: pytest.MonkeyPatch, decide_error: BaseExcep
     monkeypatch.setattr(jobs, "_import_kind_relay", lambda root, *, now: [])
     monkeypatch.setattr(jobs, "_sealed_at_for", lambda decisions, execution: _morning_now())
 
-    def _decide(root: Path, *, resolved: object = None) -> list[str]:
+    def _decide(root: Path, *, resolved: object = None, **kwargs: object) -> list[str]:
         seen.append(resolved)
         if decide_error is not None:
             raise decide_error
@@ -4167,13 +4183,19 @@ def test_morning_krx_absent_seals_from_broker_as_degraded(tmp_path: Path, monkey
     calls: list[str] = []
     _morning_stubs(monkeypatch, calls, datetime(2026, 10, 8, 8, 31, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_previous_session", _REAL_PREVIOUS_SESSION)
-    monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
+    def poll(*args, failures, **kwargs):
+        failures.append(_failing_poll_step(1))
+        return False
+
+    monkeypatch.setattr(jobs, "_poll_krx_once", poll)
     records = _capture_records(monkeypatch)
     clock = _Clock(_morning_now())
     assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == 0
     assert calls == ["build", "decide", "shadow"]
     record = records[-1]
     assert (record["job"], record["outcome"], record["reason"]) == ("morning", "DEGRADED", "sealed_from_broker")
+    assert record["metrics"]["poll_errors"] > 0
+    assert "ReadTimeout" in record["metrics"]["last_poll_error"]
     assert record["metrics"]["eligibility_sessions"] == [BROKER_PREVIOUS.isoformat()]
     assert (env.state / "broker_shadow" / "grants" / "session=2026-10-07.json").is_file()
 
@@ -4198,11 +4220,11 @@ def test_morning_late_krx_absent_seals_from_broker(tmp_path: Path, monkeypatch: 
     from src.ops.jobs import MORNING_LATE_JOB, morning_late
 
     _broker_env(tmp_path, monkeypatch)
-    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ))
+    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_previous_session", _REAL_PREVIOUS_SESSION)
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
     records = _capture_records(monkeypatch)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == 0
     assert calls == ["build", "decide", "shadow"]
     record = records[-1]
@@ -4296,7 +4318,7 @@ def test_seal_from_broker_records_grant_conflict_as_degraded(tmp_path: Path, mon
     code = jobs._seal_from_broker(
         tmp_path, job="morning", source="morning", today=DAY, data_session=BROKER_SESSION,
         now=lambda: BROKER_NOW, started=0.0, base_metrics={"data_session": BROKER_SESSION.isoformat()},
-        grant=_grant_for_env(env),
+        grant=_grant_for_env(env), decision_deadline=jobs._decision_deadline(DAY),
     )
     assert code == 1
     assert (records[-1]["outcome"], records[-1]["reason"]) == ("DEGRADED", "PITDataError")
@@ -4309,7 +4331,7 @@ def test_seal_from_broker_unsealed_result_is_recorded_as_is(tmp_path: Path, monk
     records = _capture_records(monkeypatch)
     code = jobs._seal_from_broker(
         tmp_path, job="morning", source="morning", today=DAY, data_session=BROKER_SESSION,
-        now=lambda: BROKER_NOW, started=0.0, base_metrics={}, grant=_grant_for_env(env),
+        now=lambda: BROKER_NOW, started=0.0, base_metrics={}, grant=_grant_for_env(env), decision_deadline=jobs._decision_deadline(DAY),
     )
     assert code == 1
     assert (records[-1]["outcome"], records[-1]["reason"]) == ("NO_DECISION", "PITDataError")
@@ -4336,12 +4358,12 @@ def test_morning_late_broker_check_error_keeps_no_decision(tmp_path: Path, monke
     from src.ops.jobs import morning_late
 
     _broker_env(tmp_path, monkeypatch)
-    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ))
+    calls = _late_stubs(monkeypatch, datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_previous_session", _REAL_PREVIOUS_SESSION)
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
     monkeypatch.setattr(jobs, "_verified_open", lambda day: (_ for _ in ()).throw(OSError("calendar gone")))
     records = _capture_records(monkeypatch)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == jobs.DEFERRED_EXIT
     assert calls == []
     record = records[-1]
@@ -4363,7 +4385,7 @@ def _failing_poll_step(unit_failures: int) -> object:
 def test_krx_absent_with_unit_failures_is_diagnosable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning
 
-    _morning_stubs(monkeypatch, [], datetime(2026, 10, 8, 8, 53, tzinfo=KRX_TZ))
+    _morning_stubs(monkeypatch, [], datetime(2026, 10, 8, 8, 37, tzinfo=KRX_TZ))
 
     def _poll(root: Path, session: date, decision_time: datetime, *, failures: list | None = None) -> bool:
         assert failures is not None
@@ -4371,13 +4393,13 @@ def test_krx_absent_with_unit_failures_is_diagnosable(tmp_path: Path, monkeypatc
         return False
 
     monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
-    clock = _Clock(datetime(2026, 10, 8, 8, 53, tzinfo=KRX_TZ))
+    clock = _Clock(datetime(2026, 10, 8, 8, 37, tzinfo=KRX_TZ))
     assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("NO_DECISION", "krx_absent_at_deadline")
     metrics = event["metrics"]
     assert metrics["polls"] == 3
-    assert metrics["poll_errors"] == 0
+    assert metrics["poll_errors"] == metrics["polls"]
     assert metrics["unit_failures"] == 15
     assert metrics["unit_failure_types"] == {"ProviderRetryableError<ReadTimeout": 15}
     assert metrics["last_unit_error"].startswith("ProviderRetryableError<ReadTimeout: ")
@@ -4386,9 +4408,9 @@ def test_krx_absent_with_unit_failures_is_diagnosable(tmp_path: Path, monkeypatc
 def test_krx_absent_without_failures_keeps_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.ops.jobs import morning
 
-    _morning_stubs(monkeypatch, [], datetime(2026, 10, 8, 8, 53, tzinfo=KRX_TZ))
+    _morning_stubs(monkeypatch, [], datetime(2026, 10, 8, 8, 37, tzinfo=KRX_TZ))
     monkeypatch.setattr(jobs, "_poll_krx_once", lambda *a, **k: False)
-    clock = _Clock(datetime(2026, 10, 8, 8, 53, tzinfo=KRX_TZ))
+    clock = _Clock(datetime(2026, 10, 8, 8, 37, tzinfo=KRX_TZ))
     assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     metrics = event["metrics"]
@@ -4408,7 +4430,7 @@ def test_morning_late_absent_carries_failures(tmp_path: Path, monkeypatch: pytes
         return False
 
     monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
-    now = datetime(2026, 10, 8, 10, 57, tzinfo=KRX_TZ)
+    now = datetime(2026, 10, 8, 8, 32, tzinfo=KRX_TZ)
     assert morning_late(tmp_path, today=DAY, now=lambda: now) == jobs.DEFERRED_EXIT
     event = json.loads((tmp_path / "ops" / "events" / "2026-10" / "2026-10-08.jsonl").read_text())
     assert (event["outcome"], event["reason"]) == ("NO_DECISION", "krx_absent_late")
@@ -4508,3 +4530,115 @@ def test_main_configures_level_in_format(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert jobs.main(["--data-root", str(tmp_path), "--date", "2026-10-08", "audit"]) == 0
     assert seen == ["configured"]
     assert "%(levelname)s" in JOB_LOG_FORMAT
+
+
+@pytest.mark.parametrize("state", ["reply", "worker_error", "no_reply", "timeout", "unreaped"])
+def test_isolated_poll_bounds_worker_and_preserves_failures(tmp_path, monkeypatch, state) -> None:
+    from multiprocessing import Pipe
+
+    class Process:
+        alive = False
+        killed = False
+
+        def __init__(self, *, target, args):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.alive = state in {"timeout", "unreaped"}
+            if state in {"reply", "worker_error"}:
+                self.target(*self.args)
+
+        def join(self, *, timeout):
+            assert 0 <= timeout <= 2
+
+        def is_alive(self):
+            return self.alive
+
+        def kill(self):
+            self.killed = True
+            self.alive = state == "unreaped"
+
+        def close(self):
+            assert not self.alive
+
+    def poll(*args, failures, remaining_seconds):
+        assert remaining_seconds() < 0
+        if state == "worker_error":
+            raise RuntimeError
+        failures.append(_failing_poll_step(1))
+        return True
+
+    monkeypatch.setattr(jobs, "_poll_krx_once", poll)
+    process = []
+
+    def start_process(**kwargs):
+        worker = Process(**kwargs)
+        process.append(worker)
+        return worker
+
+    monkeypatch.setattr(jobs.multiprocessing, "get_context", lambda _: SimpleNamespace(Pipe=Pipe, Process=start_process))
+    failures = []
+    def run():
+        return _REAL_ISOLATED_KRX_POLL(tmp_path, DAY, _morning_now(), _morning_now(), timeout=2, failures=failures)
+
+    if state == "reply":
+        assert run()
+        assert failures[0].failure_types == (("ProviderRetryableError<ReadTimeout", 1),)
+    else:
+        errors = {"worker_error": jobs.KrxPollWorkerFailedError, "no_reply": RuntimeError,
+                  "timeout": jobs.KrxPollDeadlineError, "unreaped": jobs.KrxPollWorkerUnreapedError}
+        with pytest.raises(errors[state]):
+            run()
+        assert process[0].killed == (state in {"timeout", "unreaped"})
+
+
+@pytest.mark.parametrize("error", [jobs.KrxPollDeadlineError, jobs.KrxPollWorkerUnreapedError])
+def test_budget_expiry_defers_without_unsafe_retry(tmp_path, monkeypatch, error) -> None:
+    _morning_stubs(monkeypatch, [], _morning_now())
+    monkeypatch.setattr(jobs, "_isolated_krx_poll", _raiser(error()))
+    monkeypatch.setattr(jobs, "_data_session_present", lambda *args: False)
+    records = _capture_records(monkeypatch)
+    clock = _Clock(_morning_now())
+    assert morning(tmp_path, today=DAY, now=clock.now, sleep=clock.sleep) == jobs.DEFERRED_EXIT
+    assert records[-1]["outcome"] == "NO_DECISION"
+    if error == jobs.KrxPollDeadlineError:
+        assert records[-1]["metrics"]["poll_errors"] == 1
+        assert records[-1]["reason"] == "krx_absent_at_deadline"
+    else:
+        assert records[-1]["reason"] == "krx_worker_not_reaped"
+
+
+@pytest.mark.parametrize("phase", ["before_grant", "before_phases", "master", "relay", "build", "context"])
+def test_early_gate_will_not_start_decision_past_cutoff(tmp_path, monkeypatch, phase) -> None:
+    import src.research.cli as research_cli
+
+    cutoff = jobs._decision_deadline(DAY)
+    clock = _Clock(cutoff if phase.startswith("before") else cutoff - timedelta(seconds=1))
+    _morning_stubs(monkeypatch, [], _morning_now())
+    monkeypatch.setattr(jobs, "_decide_phase", _raiser(AssertionError("no publish after deadline")))
+    if phase == "before_grant":
+        assert jobs._seal_from_broker(
+            tmp_path, job="morning", source="morning", today=DAY, data_session=DAY,
+            now=clock.now, started=0.0, base_metrics={}, grant=None, decision_deadline=cutoff,
+        ) == jobs.DEFERRED_EXIT
+        return
+    if phase == "master":
+        monkeypatch.setattr(jobs, "_collect_kis_master", lambda *args, **kwargs: clock.sleep(1) or {})
+    if phase == "relay":
+        monkeypatch.setattr(jobs, "_import_kind_relay", lambda *args, **kwargs: clock.sleep(1) or [])
+    if phase == "build":
+        monkeypatch.setattr(jobs, "_build_all", lambda *args, **kwargs: clock.sleep(1))
+    if phase == "context":
+        monkeypatch.setattr(research_cli, "_decide_context", lambda *_: clock.sleep(1))
+    result = jobs._run_seal_phases(tmp_path, today=DAY, data_session=DAY, now=clock.now, base_metrics={}, deadline=cutoff)
+    assert (result.outcome, result.reason) == ("NO_DECISION", "decision_deadline")
+
+
+@pytest.mark.parametrize("error", [None, jobs.KrxPollDeadlineError, jobs.KrxPollWorkerUnreapedError])
+def test_late_retry_only_uses_isolated_poll_before_cutoff(tmp_path, monkeypatch, error) -> None:
+    clock = _Clock(datetime(2026, 10, 8, 8, 45 if error is None else 32, tzinfo=KRX_TZ))
+    _late_stubs(monkeypatch, None)
+    monkeypatch.setattr(jobs, "_data_session_present", lambda *args: False)
+    monkeypatch.setattr(jobs, "_isolated_krx_poll", _raiser(error() if error else AssertionError("no polling in reserve")))
+    assert morning_late(tmp_path, today=DAY, now=clock.now) == jobs.DEFERRED_EXIT

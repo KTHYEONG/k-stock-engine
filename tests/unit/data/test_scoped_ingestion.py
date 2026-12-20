@@ -835,3 +835,40 @@ def test_industry_skip_reason_keeps_the_wrapped_cause(tmp_path: Path) -> None:
     assert report["skipped"] == {
         "0001A0": "KIS industry classification collection failed for 0001A0 cause=KeyError: 'output'"
     }
+
+
+def test_bronze_recovers_unpublished_metadata_without_replacing_payload(tmp_path: Path) -> None:
+    from src.data.bronze import BronzeStore
+
+    store = BronzeStore(tmp_path)
+    payload = b'{"records": []}'
+    receipt = store.import_bytes(payload, kind=EvidenceKind.DAILY_MARKET, retrieved_at=RETRIEVED_AT, source_label="first")
+    receipt.metadata_path.unlink()
+    recovered = store.import_bytes(payload, kind=EvidenceKind.DAILY_MARKET, retrieved_at=RETRIEVED_AT, source_label="retry")
+    assert recovered.payload_path.read_bytes() == payload
+    assert recovered.source_path == "retry"
+
+
+def test_bronze_does_not_replace_corrupt_existing_payload(tmp_path: Path) -> None:
+    from src.data.bronze import BronzeStore
+
+    store = BronzeStore(tmp_path)
+    payload = b'{"records": []}'
+    receipt = store.import_bytes(payload, kind=EvidenceKind.DAILY_MARKET, retrieved_at=RETRIEVED_AT, source_label="first")
+    receipt.payload_path.write_bytes(b"corrupt")
+    with pytest.raises(PITDataError, match="hash mismatch"):
+        store.import_bytes(payload, kind=EvidenceKind.DAILY_MARKET, retrieved_at=RETRIEVED_AT, source_label="retry")
+    assert receipt.payload_path.read_bytes() == b"corrupt"
+
+
+@pytest.mark.parametrize("metadata", ['{"kind": "wrong"}', "torn"])
+def test_bronze_fails_closed_on_invalid_canonical_metadata(tmp_path: Path, metadata: str) -> None:
+    from src.data.bronze import BronzeStore
+
+    store = BronzeStore(tmp_path)
+    payload = b'{"records": []}'
+    receipt = store.import_bytes(payload, kind=EvidenceKind.DAILY_MARKET, retrieved_at=RETRIEVED_AT, source_label="first")
+    receipt.metadata_path.write_text(metadata, encoding="utf-8")
+    with pytest.raises(PITDataError, match="invalid receipt"):
+        store.import_bytes(payload, kind=EvidenceKind.DAILY_MARKET, retrieved_at=RETRIEVED_AT, source_label="retry")
+    assert receipt.metadata_path.read_text(encoding="utf-8") == metadata

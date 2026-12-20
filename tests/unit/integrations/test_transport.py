@@ -682,3 +682,112 @@ def test_no_logging_on_success_or_terminal_4xx(caplog) -> None:  # type: ignore[
         not_found.get("ep", {})
     assert not [r for r in caplog.records if "stage=http_" in r.getMessage()]
 
+
+
+def test_morning_budget_caps_timeout_and_refuses_retry_after() -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from src.integrations.errors import ProviderRetryableError
+
+    options = []
+
+    def get(*args, **kwargs):
+        options.append(kwargs)
+        return _ok_response(status_code=503, headers={"Retry-After": "60"})
+
+    transport = _transport(
+        session=SimpleNamespace(get=get), remaining_seconds=lambda: 2.0, sleep=lambda _: pytest.fail("retry sleep"),
+    )
+    with pytest.raises(ProviderRetryableError, match="HTTP 503"):
+        transport.get("ep", {})
+    assert len(options) == 1
+    assert options[0]["timeout"] == (1.0, 1.0)
+    assert options[0]["allow_redirects"] is False
+
+
+def test_morning_budget_refuses_send_and_preserves_timeout() -> None:
+    from types import SimpleNamespace
+
+    import pytest
+    from requests.exceptions import ReadTimeout
+
+    from src.integrations.errors import ProviderRetryableError
+
+    def get(*args, **kwargs):
+        raise ReadTimeout
+
+    quota = SimpleNamespace(acquire=lambda **_: pytest.fail("quota attempt"))
+    transport = _transport(session=SimpleNamespace(get=get), remaining_seconds=lambda: 0.0, quota=quota)
+    with pytest.raises(ProviderRetryableError, match="budget exhausted"):
+        transport.get("ep", {})
+    transport = _transport(
+        session=SimpleNamespace(get=get), remaining_seconds=lambda: 0.05, sleep=lambda _: pytest.fail("retry sleep"),
+    )
+    with pytest.raises(ProviderRetryableError) as failed:
+        transport.get("ep", {})
+    assert isinstance(failed.value.__cause__, ReadTimeout)
+
+
+def test_morning_budget_expires_during_quota_or_pacing() -> None:
+    import pytest
+    from types import SimpleNamespace
+
+    from src.integrations.errors import ProviderRetryableError
+
+    remaining = 2.0
+    attempts = 0
+
+    def acquire(**kwargs):
+        nonlocal attempts, remaining
+        attempts += 1
+        if attempts == 2:
+            remaining = 0.25
+
+    transport = _transport(
+        session=SimpleNamespace(get=lambda *args, **kwargs: _ok_response()),
+        remaining_seconds=lambda: remaining, quota=SimpleNamespace(acquire=acquire),
+        min_interval_seconds=1.0, monotonic=lambda: 0.0,
+    )
+    assert transport.get("ep", {}).status_code == 200
+    with pytest.raises(ProviderRetryableError, match="before pacing"):
+        transport.get("ep", {})
+
+
+def test_previous_failure_survives_budget_loss_before_retry() -> None:
+    import pytest
+    from types import SimpleNamespace
+    from requests.exceptions import ReadTimeout
+
+    from src.integrations.errors import ProviderRetryableError
+
+    def get(*args, **kwargs):
+        raise ReadTimeout
+
+    for available in ([10.0, 10.0, 10.0, 0.0], [10.0, 10.0, 10.0, 0.5, 0.5]):
+        budget = iter(available)
+        transport = _transport(
+            session=SimpleNamespace(get=get), remaining_seconds=lambda budget=budget: next(budget), sleep=lambda _: None,
+            monotonic=lambda: 0.0, min_interval_seconds=1.0,
+        )
+        with pytest.raises(ProviderRetryableError) as failed:
+            transport.get("ep", {})
+        assert isinstance(failed.value.__cause__, ReadTimeout)
+
+
+def test_budget_refuses_retry_requested_by_classification() -> None:
+    import pytest
+    from types import SimpleNamespace
+
+    from src.integrations.errors import ProviderRetryableError
+
+    def classify(_):
+        raise ProviderRetryableError("provider response not ready")
+
+    transport = _transport(
+        session=SimpleNamespace(get=lambda *args, **kwargs: _ok_response()),
+        remaining_seconds=lambda: 0.05, sleep=lambda _: pytest.fail("retry sleep"),
+    )
+    with pytest.raises(ProviderRetryableError, match="provider response not ready"):
+        transport.get("ep", {}, classify=classify)

@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import logging
+import multiprocessing
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,8 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from multiprocessing.connection import Connection
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -122,6 +124,7 @@ _SEAL_TAIL_SESSIONS: Final = 800
 
 _DEADLINE_HOUR: Final = 8
 _DEADLINE_MINUTE: Final = 55
+_SEAL_RESERVE: Final = timedelta(minutes=15)
 _LATE_SEAL_HOUR: Final = 9
 # Host exit-code contract (C1): units list SuccessExitStatus=75, so a deferral never fires OnFailure.
 DEFERRED_EXIT: Final = 75
@@ -413,6 +416,7 @@ def _catchup_unresolved(catchup: Mapping[str, object]) -> str | None:
 
 def _poll_krx_once(
     data_root: Path, session: date, decision_time: datetime, *, failures: list[CollectionStepReport] | None = None,
+    remaining_seconds: Callable[[], float] | None = None,
 ) -> bool:
     from dataclasses import replace
 
@@ -420,7 +424,7 @@ def _poll_krx_once(
     from src.data.runtime import resolve_data_runtime
 
     ctx = build_refresh_context(resolve_data_runtime(data_root=Path(data_root)), decision_time=_aware(decision_time))
-    ctx = replace(ctx, retry_krx_session=session)
+    ctx = replace(ctx, retry_krx_session=session, krx_remaining_seconds=remaining_seconds)
     steps = tuple(step for step in _default_collection_steps() if step[0] in KRX_COLLECT_STEPS)
     report = run_collection_jobs(ctx, dry_run=False, emit=lambda payload: None, steps=steps)
     if failures is not None:
@@ -464,6 +468,70 @@ def _collect_kis_master(data_root: Path, *, now: datetime) -> dict[str, object]:
     return {"status": report.steps[-1].status, "done": report.steps[-1].done}
 
 
+class KrxPollDeadlineError(TimeoutError):
+    """The isolated poll exhausted the morning collection budget."""
+
+
+class KrxPollWorkerFailedError(RuntimeError):
+    """The isolated poll failed and reported its exception class."""
+
+
+class KrxPollWorkerUnreapedError(RuntimeError):
+    """The worker may still own a writer lock after termination."""
+
+
+def _isolated_krx_worker(
+    connection: Connection, root: Path, session: date, decision_time: datetime, deadline: datetime,
+) -> None:
+    configure_job_logging()
+
+    def remaining() -> float:
+        return (deadline - datetime.now(KRX_TZ)).total_seconds()
+
+    try:
+        failures: list[CollectionStepReport] = []
+        present = _poll_krx_once(root, session, decision_time, failures=failures, remaining_seconds=remaining)
+    except Exception as exc:
+        connection.send((False, [], type(exc).__name__))
+    else:
+        connection.send((present, failures, None))
+    finally:
+        connection.close()
+
+
+def _isolated_krx_poll(
+    root: Path, session: date, decision_time: datetime, deadline: datetime,
+    *, timeout: float, failures: list[CollectionStepReport],
+) -> bool:
+    context = multiprocessing.get_context("spawn")
+    expires = time.monotonic() + timeout
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(target=_isolated_krx_worker, args=(sender, root, session, decision_time, deadline))
+    try:
+        process.start()
+        sender.close()
+        process.join(timeout=max(0.0, expires - time.monotonic()))
+        if process.is_alive():
+            raise KrxPollDeadlineError
+        try:
+            present, steps, error = receiver.recv()
+        except EOFError as exc:
+            raise RuntimeError("krx_worker_no_result") from exc
+        failures.extend(steps)
+        if error is not None:
+            raise KrxPollWorkerFailedError(error)
+        return bool(present)
+    finally:
+        sender.close()
+        receiver.close()
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=1)
+            if process.is_alive():
+                raise KrxPollWorkerUnreapedError
+        process.close()
+
+
 @dataclass(frozen=True, slots=True)
 class KrxWait:
     present: bool
@@ -493,32 +561,46 @@ def _wait_for_krx(
             sum(failure_counts.values()), tuple(sorted(failure_counts.items())), last_unit_error,
         )
 
-    while True:
-        if _aware(now()) > deadline:
-            return outcome(False)
+    expires = time.monotonic() + (deadline - _aware(now())).total_seconds()
+
+    def remaining() -> float:
+        return min((deadline - _aware(now())).total_seconds(), expires - time.monotonic())
+
+    while (budget := remaining()) > 0:
         decision_time = _aware(now())
         poll_failures: list[CollectionStepReport] = []
+        polls += 1
         try:
-            present = _poll_krx_once(Path(data_root), session, decision_time, failures=poll_failures)
-        except Exception as exc:
-            polls += 1
+            present = _isolated_krx_poll(
+                Path(data_root), session, decision_time, deadline, timeout=budget, failures=poll_failures,
+            )
+        except KrxPollWorkerUnreapedError:
+            raise
+        except KrxPollDeadlineError:
+            # A timed-out child may have committed this receipt before a later endpoint stalled.
             poll_errors += 1
-            last_error = type(exc).__name__
-            last_poll_raised = True
-            _LOG.error("[DATA] stage=krx_poll status=error error=%s", type(exc).__name__, exc_info=exc)
-            present = False
-        else:
-            polls += 1
+            last_error = "krx_poll_deadline"
             last_poll_raised = False
+            return outcome(_data_session_present(Path(data_root), session))
+        except Exception as exc:
+            poll_errors += 1
+            last_error = str(exc) if isinstance(exc, KrxPollWorkerFailedError) else type(exc).__name__
+            last_poll_raised = True
+            _log_job_failure("krx_poll", exc)
+        else:
             counts, latest = _unit_failure_summary(poll_failures)
-            failure_counts.update(counts)
-            if latest is not None:
+            last_poll_raised = False
+            if counts:
+                poll_errors += 1
+                last_error = latest
                 last_unit_error = latest
+                failure_counts.update(counts)
             if present:
                 return outcome(True)
-        if _aware(now()) >= deadline:
-            return outcome(False)
-        sleep(min(POLL_INTERVAL_S, (deadline - _aware(now())).total_seconds()))
+        pause = min(POLL_INTERVAL_S, remaining())
+        if pause > 0:
+            sleep(pause)
+    return outcome(False)
 
 
 def _build_all(data_root: Path, *, decision_time: datetime) -> object:
@@ -614,7 +696,10 @@ def _production_spec_refusal(root: Path, job: str, today: date, now: datetime) -
     return False
 
 
-def _decide_phase(data_root: Path, *, resolved: Any | None = None) -> list[str]:
+def _decide_phase(
+    data_root: Path, *, resolved: Any | None = None, deadline: datetime | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> list[str]:
     from src.research.cli import _run_decide
     from src.research.strategy_file import require_production_spec
 
@@ -623,7 +708,7 @@ def _decide_phase(data_root: Path, *, resolved: Any | None = None) -> list[str]:
     args = argparse.Namespace(
         scope_config=None, data_root=Path(data_root), spec=paths.spec, state=paths.state,
         models_dir=_models_base(paths.spec, paths.state_root), decisions_dir=paths.decisions,
-        tail_sessions=_SEAL_TAIL_SESSIONS, capital=None,
+        tail_sessions=_SEAL_TAIL_SESSIONS, capital=None, decision_deadline=deadline, decision_clock=now,
     )
     result = dict(_run_decide(args, resolved=resolved))
     sealed = result.get("sealed", [])
@@ -1253,10 +1338,14 @@ def _note_phase_peak(peaks: dict[str, float], phase: str) -> None:
 
 def _run_seal_phases(
     root: Path, *, today: date, data_session: date, now: Callable[[], datetime],
-    base_metrics: Mapping[str, object],
+    base_metrics: Mapping[str, object], deadline: datetime | None = None,
 ) -> SealRun:
     """Relay import, build, decide and shadow for ``today``; maps every failure to a (outcome, reason, metrics) triple."""
+    if deadline is not None and _aware(now()) >= deadline:
+        return SealRun("NO_DECISION", "decision_deadline", dict(base_metrics), None)
     kis_master = _collect_kis_master(root, now=_aware(now()))
+    if deadline is not None and _aware(now()) >= deadline:
+        return SealRun("NO_DECISION", "decision_deadline", {**base_metrics, "kis_master": kis_master}, None)
     mark = time.monotonic()
     relay = _import_kind_relay(root, now=_aware(now()))
     relay_s = time.monotonic() - mark
@@ -1268,6 +1357,8 @@ def _run_seal_phases(
     from src.data.pipeline_graph import reset_peak_rss
 
     try:
+        if deadline is not None and _aware(now()) >= deadline:
+            raise PITDataError("decision_deadline")
         mark = time.monotonic()
         reset_peak_rss()
         build_report = _build_all(root, decision_time=_aware(now()))
@@ -1278,9 +1369,13 @@ def _run_seal_phases(
         reset_peak_rss()
         from src.research.cli import _decide_context
 
+        if deadline is not None and _aware(now()) >= deadline:
+            raise PITDataError("decision_deadline")
         resolved = _decide_context(argparse.Namespace(scope_config=None, data_root=root), _SEAL_TAIL_SESSIONS)
         _log_morning_phase("decide_context", mark)
-        sealed = _decide_phase(root, resolved=resolved)
+        if deadline is not None and _aware(now()) >= deadline:
+            raise PITDataError("decision_deadline")
+        sealed = _decide_phase(root, resolved=resolved, deadline=deadline, now=now)
         _note_phase_peak(phase_peaks, "decide")
         decide_s = time.monotonic() - mark
         _log_morning_phase("decide", mark)
@@ -1310,7 +1405,7 @@ def _run_seal_phases(
     except PITDataError as exc:
         outcome: Literal["SEALED", "NO_DECISION", "DEGRADED"] = "DEGRADED" if phase == "shadow" else "NO_DECISION"
         return SealRun(
-            outcome, type(exc).__name__,
+            outcome, "decision_deadline" if str(exc) == "decision_deadline" else type(exc).__name__,
             {"data_session": data_session.isoformat(), **dict(base_metrics),
              "peak_rss_mb": _peak_rss_mb(), "node_peak_rss_mb": _node_peak_metrics(build_report),
              "phase_peak_rss_mb": dict(phase_peaks),
@@ -1488,21 +1583,25 @@ def _broker_seal_check_unguarded(root: Path, *, today: date, data_session: date,
 def _seal_from_broker(
     root: Path, *, job: str, source: str, today: date, data_session: date, now: Callable[[], datetime],
     started: float, base_metrics: Mapping[str, object], grant: BrokerGrant,
+    decision_deadline: datetime,
 ) -> int:
     """Write the grant, seal the session from broker evidence and record it as DEGRADED sealed_from_broker."""
     from src.data.broker_grant import write_broker_grant
     from src.data.runtime import resolve_data_runtime
 
+    if _aware(now()) >= decision_deadline:
+        _record(root, job, "NO_DECISION", today, _aware(now()), reason="decision_deadline", metrics=dict(base_metrics))
+        return DEFERRED_EXIT
     state_root = resolve_data_runtime(data_root=Path(root)).workspace.state_root
     try:
         write_broker_grant(grant, state_root=state_root)
     except PITDataError as exc:
         _record(root, job, "DEGRADED", today, _aware(now()), reason=type(exc).__name__, metrics=dict(base_metrics))
         return 1
-    result = _run_seal_phases(root, today=today, data_session=data_session, now=now, base_metrics=base_metrics)
+    result = _run_seal_phases(root, today=today, data_session=data_session, now=now, base_metrics=base_metrics, deadline=decision_deadline)
     if result.outcome != "SEALED" or result.sealed_at is None:
         _record(root, job, result.outcome, today, _aware(now()), reason=result.reason, metrics=result.metrics)
-        return 1
+        return DEFERRED_EXIT if result.reason == "decision_deadline" else 1
     eligibility = _eligibility_document(state_root) or {}
     metrics: dict[str, object] = {
         **result.metrics,
@@ -1515,14 +1614,25 @@ def _seal_from_broker(
     return 0
 
 
+def _decision_deadline(today: date) -> datetime:
+    return datetime(today.year, today.month, today.day, _DEADLINE_HOUR, _DEADLINE_MINUTE, tzinfo=KRX_TZ)
+
+
 def _morning_impl(
     root: Path, *, today: date, data_session: date, now: Callable[[], datetime],
     started: float, wait: KrxWait, wait_s: float,
 ) -> int:
+    decision_deadline = _decision_deadline(today)
     base_metrics: dict[str, object] = {
         "data_session": data_session.isoformat(), "wait_s": wait_s,
+        "polls": wait.polls, "poll_errors": wait.poll_errors, "last_poll_error": wait.last_error,
+        "decision_deadline": decision_deadline.isoformat(),
+        "krx_poll_cutoff": (decision_deadline - _SEAL_RESERVE).isoformat(),
         **_unit_failure_metrics(dict(wait.unit_failure_types), wait.last_unit_error),
     }
+    if _aware(now()) >= decision_deadline:
+        _record(root, "morning", "NO_DECISION", today, _aware(now()), reason="decision_deadline", metrics=base_metrics)
+        return DEFERRED_EXIT
     if not wait.present:
         reason = (
             f"krx_poll_error_at_deadline:{wait.last_error}"
@@ -1532,20 +1642,20 @@ def _morning_impl(
         check = _broker_seal_check(root, today=today, data_session=data_session, now=_aware(now()))
         if check.grant is not None:
             return _seal_from_broker(root, job="morning", source="morning", today=today, data_session=data_session,
-                                     now=now, started=started, base_metrics=base_metrics, grant=check.grant)
+                                     now=now, started=started, base_metrics=base_metrics, grant=check.grant,
+                                     decision_deadline=decision_deadline)
         _record(
             root, "morning", "NO_DECISION", today, _aware(now()), reason=reason,
             metrics={**base_metrics, "peak_rss_mb": _peak_rss_mb(), "node_peak_rss_mb": {},
-                      "polls": wait.polls, "poll_errors": wait.poll_errors,
-                      "last_poll_error": wait.last_error, "broker_seal_refused": check.reason},
+                      "broker_seal_refused": check.reason},
         )
         # KRX simply had no T-1 bars: expected no-action (one NO_SEAL page via the unit hook); a raising poll pages.
         return DEFERRED_EXIT if reason == "krx_absent_at_deadline" else 1
-    result = _run_seal_phases(root, today=today, data_session=data_session, now=now, base_metrics=base_metrics)
+    result = _run_seal_phases(root, today=today, data_session=data_session, now=now, base_metrics=base_metrics, deadline=decision_deadline)
     if result.outcome != "SEALED" or result.sealed_at is None:
         _record(root, "morning", result.outcome, today, _aware(now()),
                 reason=result.reason, metrics=result.metrics)
-        return 1
+        return DEFERRED_EXIT if result.reason == "decision_deadline" else 1
     elapsed_s = time.monotonic() - started
     metrics: dict[str, object] = {**result.metrics, "elapsed_s": elapsed_s}
     opened = datetime(today.year, today.month, today.day, _LATE_SEAL_HOUR, tzinfo=KRX_TZ)
@@ -1583,9 +1693,12 @@ def morning(data_root: Path, *, today: date, now: Callable[[], datetime], sleep:
             _record(root, "morning", "DEGRADED", today, _aware(now()), reason=type(exc).__name__)
             return 1
         started = time.monotonic()
-        deadline = datetime(today.year, today.month, today.day, _DEADLINE_HOUR, _DEADLINE_MINUTE, tzinfo=KRX_TZ)
+        deadline = _decision_deadline(today)
         try:
-            wait = _wait_for_krx(root, data_session, now=now, sleep=sleep, deadline=deadline)
+            wait = _wait_for_krx(root, data_session, now=now, sleep=sleep, deadline=deadline - _SEAL_RESERVE)
+        except KrxPollWorkerUnreapedError:
+            _record(root, "morning", "NO_DECISION", today, _aware(now()), reason="krx_worker_not_reaped")
+            return DEFERRED_EXIT
         except Exception as exc:
             _log_job_failure("morning", exc)
             outcome = "NO_DECISION" if isinstance(exc, PITDataError) else "DEGRADED"
@@ -1597,7 +1710,7 @@ def morning(data_root: Path, *, today: date, now: Callable[[], datetime], sleep:
 
 
 def morning_late(data_root: Path, *, today: date, now: Callable[[], datetime]) -> int:
-    """Seal a missed morning decision after the deadline; records DEGRADED late_seal, never OK; returns the exit code."""
+    """Retry a missed morning seal with available evidence before the decision deadline."""
     from src.ops.run_outcome import load_run_outcomes
 
     root = Path(data_root)
@@ -1641,48 +1754,52 @@ def morning_late(data_root: Path, *, today: date, now: Callable[[], datetime]) -
             rerun_of: object = load_run_outcomes(root / "ops" / "events", today).get("morning")
         except Exception:
             rerun_of = None
-        poll_start = time.monotonic()
+        decision_deadline = _decision_deadline(today)
+        if _aware(now()) >= decision_deadline:
+            _record(root, MORNING_LATE_JOB, "NO_DECISION", today, _aware(now()), reason="decision_deadline")
+            return DEFERRED_EXIT
+        evidence_check_started = time.monotonic()
         poll_failures: list[CollectionStepReport] = []
+        cutoff = decision_deadline - _SEAL_RESERVE
         try:
-            present = _poll_krx_once(root, data_session, started, failures=poll_failures)
-        except PITDataError as exc:
-            wait_s = time.monotonic() - poll_start
-            _record(root, MORNING_LATE_JOB, "NO_DECISION", today, _aware(now()), reason=type(exc).__name__,
-                    metrics={"data_session": data_session.isoformat(), "wait_s": wait_s, "late": True,
-                             "rerun_of": rerun_of, "peak_rss_mb": _peak_rss_mb(),
-                             "node_peak_rss_mb": {}})
-            return 1
+            decision_time = _aware(now())
+            if decision_time < cutoff:
+                present = _isolated_krx_poll(
+                    root, data_session, decision_time, cutoff,
+                    timeout=(cutoff - decision_time).total_seconds(), failures=poll_failures,
+                )
+            else:
+                present = _data_session_present(root, data_session)
+        except KrxPollWorkerUnreapedError:
+            _record(root, MORNING_LATE_JOB, "NO_DECISION", today, _aware(now()), reason="krx_worker_not_reaped")
+            return DEFERRED_EXIT
+        except KrxPollDeadlineError:
+            present = _data_session_present(root, data_session)
         except Exception as exc:
-            wait_s = time.monotonic() - poll_start
-            _log_job_failure(MORNING_LATE_JOB, exc)
-            _record(root, MORNING_LATE_JOB, "DEGRADED", today, _aware(now()), reason=type(exc).__name__,
-                    metrics={"data_session": data_session.isoformat(), "wait_s": wait_s, "late": True,
-                             "rerun_of": rerun_of, "peak_rss_mb": _peak_rss_mb(),
-                             "node_peak_rss_mb": {}})
+            outcome = "NO_DECISION" if isinstance(exc, PITDataError) else "DEGRADED"
+            _record(root, MORNING_LATE_JOB, outcome, today, _aware(now()), reason=type(exc).__name__,
+                    metrics={"data_session": data_session.isoformat(), "late": True, "rerun_of": rerun_of})
             return 1
-        wait_s = time.monotonic() - poll_start
-        unit_metrics = _unit_failure_metrics(*_unit_failure_summary(poll_failures))
+        base_metrics: dict[str, object] = {
+            "data_session": data_session.isoformat(), "rerun_of": rerun_of, "late": True,
+            "wait_s": time.monotonic() - evidence_check_started,
+            "decision_deadline": decision_deadline.isoformat(),
+            **_unit_failure_metrics(*_unit_failure_summary(poll_failures)),
+        }
         if not present:
             check = _broker_seal_check(root, today=today, data_session=data_session, now=_aware(now()))
             if check.grant is not None:
                 return _seal_from_broker(
                     root, job=MORNING_LATE_JOB, source="morning_late", today=today, data_session=data_session,
-                    now=now, started=mono_start,
-                    base_metrics={"data_session": data_session.isoformat(), "rerun_of": rerun_of, "late": True,
-                                  "wait_s": wait_s, **unit_metrics},
-                    grant=check.grant,
+                    now=now, started=mono_start, decision_deadline=decision_deadline,
+                    base_metrics=base_metrics, grant=check.grant,
                 )
             _record(root, MORNING_LATE_JOB, "NO_DECISION", today, _aware(now()), reason="krx_absent_late",
-                    metrics={"data_session": data_session.isoformat(), "wait_s": wait_s, "late": True,
-                             "rerun_of": rerun_of, "peak_rss_mb": _peak_rss_mb(),
-                             "node_peak_rss_mb": {}, "broker_seal_refused": check.reason, **unit_metrics})
+                    metrics={**base_metrics, "peak_rss_mb": _peak_rss_mb(), "node_peak_rss_mb": {},
+                             "broker_seal_refused": check.reason})
             return DEFERRED_EXIT
-        base_metrics: dict[str, object] = {
-            "data_session": data_session.isoformat(), "rerun_of": rerun_of,
-            "late": True, "wait_s": wait_s, **unit_metrics,
-        }
         result = _run_seal_phases(root, today=today, data_session=data_session, now=now,
-                                  base_metrics=base_metrics)
+                                  base_metrics=base_metrics, deadline=decision_deadline)
         if result.outcome != "SEALED" or result.sealed_at is None:
             _record(root, MORNING_LATE_JOB, result.outcome, today, _aware(now()),
                     reason=result.reason, metrics=result.metrics)

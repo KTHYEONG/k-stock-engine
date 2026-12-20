@@ -1,8 +1,11 @@
 """Content-addressed Bronze ingestion."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -25,23 +28,10 @@ class BronzeStore:
         payload_dir = self.root / kind.value / content_hash
         payload_path = payload_dir / "payload.json"
         metadata_path = payload_dir / "receipt.json"
-        if payload_dir.exists() and payload_path.exists() and metadata_path.exists():
-            if hashlib.sha256(payload_path.read_bytes()).hexdigest() != content_hash:
-                raise PITDataError(f"hash mismatch for existing payload {payload_path}")
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            if metadata.get("content_hash") != content_hash:
-                raise PITDataError(f"hash mismatch in receipt {metadata_path}")
-            return BronzeReceipt(
-                kind=kind,
-                content_hash=content_hash,
-                source_path=str(metadata.get("source_path", source_label)),
-                retrieved_at=datetime.fromisoformat(metadata["retrieved_at"]),
-                ingested_at=datetime.fromisoformat(metadata["ingested_at"]),
-                payload_path=payload_path,
-                metadata_path=metadata_path,
-            )
         payload_dir.mkdir(parents=True, exist_ok=True)
-        payload_path.write_bytes(payload)
+        self._publish(payload_path, payload)
+        if hashlib.sha256(payload_path.read_bytes()).hexdigest() != content_hash:
+            raise PITDataError(f"hash mismatch for existing payload {payload_path}")
         ingested_at = datetime.now(UTC)
         if retrieved_at.tzinfo is None:
             retrieved_at = retrieved_at.replace(tzinfo=UTC)
@@ -52,13 +42,34 @@ class BronzeStore:
             "retrieved_at": retrieved_at.isoformat(),
             "ingested_at": ingested_at.isoformat(),
         }
-        metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8")
+        self._publish(metadata_path, json.dumps(metadata, indent=2, sort_keys=True).encode("utf-8"))
+        try:
+            stored = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if stored.get("content_hash") != content_hash or stored.get("kind") != kind.value:
+                raise ValueError("metadata mismatch")
+            stored_retrieved = datetime.fromisoformat(stored["retrieved_at"])
+            stored_ingested = datetime.fromisoformat(stored["ingested_at"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise PITDataError(f"invalid receipt {metadata_path}") from exc
         return BronzeReceipt(
             kind=kind,
             content_hash=content_hash,
-            source_path=source_label,
-            retrieved_at=retrieved_at,
-            ingested_at=ingested_at,
+            source_path=str(stored.get("source_path", source_label)),
+            retrieved_at=stored_retrieved,
+            ingested_at=stored_ingested,
             payload_path=payload_path,
             metadata_path=metadata_path,
         )
+
+    @staticmethod
+    def _publish(path: Path, content: bytes) -> None:
+        if path.exists():
+            return
+        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
+            with contextlib.suppress(FileExistsError):
+                os.link(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)

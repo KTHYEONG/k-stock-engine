@@ -113,6 +113,7 @@ class KrxApiClient:
         daily_limit: int | None = None,
         min_interval_seconds: float | None = None,
         now: Callable[[], datetime] | None = None,
+        remaining_seconds: Callable[[], float] | None = None,
     ) -> None:
         cleaned = api_key.strip().strip("\"'") if isinstance(api_key, str) else ""
         if not cleaned:
@@ -134,6 +135,7 @@ class KrxApiClient:
             retry=RetryPolicy(max_attempts=_MAX_HTTP_ATTEMPTS),
             quota=gate,
             timeout_seconds=_TIMEOUT_SECONDS,
+            remaining_seconds=remaining_seconds,
             session=requests.Session(),
             sleep=lambda seconds: time.sleep(seconds),
             monotonic=lambda: time.monotonic(),
@@ -444,6 +446,7 @@ def build_scoped_krx_client(
     policy: KrxPolicy,
     quota_store: ProviderQuotaStateStore,
     now: Callable[[], datetime] | None = None,
+    remaining_seconds: Callable[[], float] | None = None,
 ) -> KrxApiClient:
     """Build the KRX collector for one declared key from its provider policy.
 
@@ -459,4 +462,5 @@ def build_scoped_krx_client(
         daily_limit=policy.daily_limit,
         min_interval_seconds=policy.min_interval_seconds,
         now=now,
+        remaining_seconds=remaining_seconds,
     )

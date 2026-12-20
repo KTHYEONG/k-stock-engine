@@ -9,7 +9,7 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -511,11 +511,17 @@ def read_chain(decisions_dir: Path) -> tuple[SealedDecision, ...]:
     return tuple(out)
 
 
-def seal(decisions_dir: Path, decision: SealedDecision) -> SealedDecision:
+def seal(
+    decisions_dir: Path, decision: SealedDecision, *, deadline: datetime | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> SealedDecision:
     """Append one decision to the hash chain; returns it with prev_hash and hash set. Raises on a conflicting re-seal."""
     from src.core.krx_calendar import xkrx_calendar_through
     from src.core.time import KRX_TZ
 
+    if deadline is not None and now is None:
+        def now() -> datetime:
+            return datetime.now(KRX_TZ)
     day = decision.data_session
     execution = xkrx_calendar_through(day).advance(
         datetime(day.year, day.month, day.day, tzinfo=KRX_TZ), 1
@@ -527,12 +533,15 @@ def seal(decisions_dir: Path, decision: SealedDecision) -> SealedDecision:
     with (root / ".chain.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return _seal(root, decision)
+            return _seal(root, decision, deadline=deadline, now=now)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _seal(root: Path, decision: SealedDecision) -> SealedDecision:
+def _seal(
+    root: Path, decision: SealedDecision, *, deadline: datetime | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> SealedDecision:
     chain = read_chain(root)
     prev = chain[-1].hash if chain else _GENESIS_HASH
     target = _decision_file(root, decision.data_session)
@@ -551,12 +560,21 @@ def _seal(root: Path, decision: SealedDecision) -> SealedDecision:
             if not any(item.data_session == existing.data_session for item in chain):
                 if existing.prev_hash != prev or (chain and existing.data_session <= chain[-1].data_session):
                     raise ValueError("orphan decision does not extend the chain")
+                if deadline is not None and now is not None and now() >= deadline:
+                    raise PITDataError("decision_deadline")
                 record = dict(old, hash=existing.hash)
                 _append_record(root, record)
             return existing
         raise ValueError(f"conflicting seal for {decision.data_session.isoformat()}")
     if chain and decision.data_session <= chain[-1].data_session:
         raise ValueError("decision sessions must be strictly increasing")
+    if deadline is not None and now is not None:
+        from dataclasses import replace
+
+        published_at = now()
+        if published_at >= deadline:
+            raise PITDataError("decision_deadline")
+        decision = replace(decision, sealed_at=published_at)
     staged = SealedDecision(
         data_session=decision.data_session,
         execution_session=decision.execution_session,

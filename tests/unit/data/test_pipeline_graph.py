@@ -2866,3 +2866,20 @@ def test_failed_required_step_records_error_detail(tmp_path: Path) -> None:
     assert step.status == "failed"
     assert step.last_error == "RuntimeError: boom"
     assert step.failure_types == (("RuntimeError", 1),)
+
+
+def test_collection_stops_before_next_step_when_krx_budget_expires(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    budget = iter([1.0, 0.0])
+    ctx = replace(_fixture_context(tmp_path), krx_remaining_seconds=lambda: next(budget))
+
+    def first(*args, **kwargs):
+        return CollectionStepReport("first", "complete", 1, 0, 1)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a step was started after the KRX poll cutoff")
+
+    report = run_collection_jobs(ctx, dry_run=False, emit=lambda _: None,
+                                 steps=(("first", first), ("second", forbidden)))
+    assert [step.job for step in report.steps] == ["first"]

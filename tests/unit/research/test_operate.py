@@ -842,3 +842,29 @@ def test_advance_rejects_nonpositive_levels(name: str) -> None:
     series[name][-1] = 0.0
     with pytest.raises(PITDataError, match=name):
         _advance(state, spec, cube, panel, scorer, capital_krw=CAPITAL, cash_buffer=BUFFER, series=series)
+
+
+def test_seal_deadline_guards_new_and_orphan_records(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    decision = _sealed(date(2021, 6, 1))
+    cutoff = datetime(2021, 6, 2, 8, 55, tzinfo=KRX)
+    earlier = cutoff - timedelta(seconds=1)
+    with pytest.raises(PITDataError, match="decision_deadline"):
+        seal(tmp_path, decision, deadline=cutoff, now=lambda: cutoff)
+    assert read_chain(tmp_path) == ()
+    assert not (tmp_path / "2021-06-01.json").exists()
+
+    first = seal(tmp_path, decision, deadline=cutoff, now=lambda: earlier)
+    assert first.sealed_at == earlier
+    (tmp_path / "chain.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(PITDataError, match="decision_deadline"):
+        seal(tmp_path, replace(decision, sealed_at=earlier), deadline=cutoff, now=lambda: cutoff)
+    assert read_chain(tmp_path) == ()
+
+
+def test_seal_uses_real_clock_when_only_deadline_is_supplied(tmp_path: Path) -> None:
+    cutoff = datetime(2021, 6, 2, 8, 55, tzinfo=KRX)
+    with pytest.raises(PITDataError, match="decision_deadline"):
+        seal(tmp_path, _sealed(date(2021, 6, 1)), deadline=cutoff)
+    assert read_chain(tmp_path) == ()

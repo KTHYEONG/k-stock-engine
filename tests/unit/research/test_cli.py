@@ -1847,6 +1847,19 @@ def test_decide_multi_year_catch_up(
     assert state_path.read_text(encoding="utf-8") == prior_state
     capsys.readouterr()
     monkeypatch.setattr(cli_module, "_scorer_for", lambda models_dir, year, expected: scorers[year])
+    from src.core.krx_calendar import xkrx_calendar_through
+
+    execution = xkrx_calendar_through(sessions[-1]).advance(_at(sessions[-1]), 1).astimezone(krx)
+    cutoff = execution.replace(hour=8, minute=55)
+    published = cutoff - timedelta(seconds=1)
+    run_decide = cli_module._run_decide
+
+    def timed_decide(args):
+        args.decision_deadline = cutoff
+        args.decision_clock = lambda: published
+        return run_decide(args)
+
+    monkeypatch.setattr(cli_module, "_run_decide", timed_decide)
     assert main(["decide", "--spec", str(spec_toml), "--state", str(state_path), "--models-dir", str(models),
                  "--decisions-dir", str(decisions)]) == 0
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
@@ -1857,6 +1870,7 @@ def test_decide_multi_year_catch_up(
         if line.strip()
     }
     assert chained == set(out["sealed"])
+    assert json.loads((decisions / "chain.jsonl").read_text().splitlines()[-1])["sealed_at"] == published.isoformat()
     assert load_state(state_path).last_session == sessions[-1]
     chain_before = (decisions / "chain.jsonl").read_bytes()
     state_path.write_text(prior_state, encoding="utf-8")

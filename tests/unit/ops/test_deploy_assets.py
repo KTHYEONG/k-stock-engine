@@ -1287,3 +1287,17 @@ def test_h1_split_stale() -> None:
 def test_a2_lists_collect_only() -> None:
     text = PROBE.read_text(encoding="utf-8")
     assert '"reconcile:", "collect_only:"' in text
+
+
+def test_r1_requires_broker_seal_before_cutoff() -> None:
+    sealed = _probe_fn("r1_sealed")
+    event = {"outcome": "DEGRADED", "reason": "sealed_from_broker", "metrics": {
+        "sealed": ["2026-12-18"], "sealed_at": "2026-12-21T08:54:59+09:00",
+        "decision_deadline": "2026-12-21T08:55:00+09:00",
+    }}
+    assert sealed(event, "2026-12-18")
+    assert not sealed(event, "2026-12-17")
+    event["metrics"]["sealed_at"] = "2026-12-21T08:55:00+09:00"
+    assert not sealed(event, "2026-12-18")
+    del event["metrics"]["decision_deadline"]
+    assert sealed(event, "2026-12-18")

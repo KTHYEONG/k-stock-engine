@@ -144,6 +144,7 @@ class RefreshContext:
     superseded_receipts: frozenset[str] = frozenset()
     deferred_build_kinds: frozenset[str] = frozenset()
     retry_krx_session: date | None = None
+    krx_remaining_seconds: Callable[[], float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1566,6 +1567,7 @@ def _run_krx_collection_step(
         collector = build_scoped_krx_client(
             policy=provider.krx,
             quota_store=ProviderQuotaStateStore(ctx.runtime.workspace.state_root / "quota"),
+            remaining_seconds=ctx.krx_remaining_seconds,
         )
     job_ctx = build_krx_job_context(runtime=ctx.runtime, provider=provider, collector=collector)
     job_ctx = replace(job_ctx, retry_empty_session=ctx.retry_krx_session)
@@ -2020,6 +2022,8 @@ def run_collection_jobs(
             raise
 
     for name, step in steps if steps is not None else _default_collection_steps():
+        if ctx.krx_remaining_seconds is not None and ctx.krx_remaining_seconds() <= 0:
+            break
         emit_failure = None
         try:
             report = step(ctx, dry_run=dry_run, emit=step_emit)

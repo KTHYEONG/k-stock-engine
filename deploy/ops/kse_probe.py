@@ -65,6 +65,20 @@ def a1_verdict(
     return "WARN"
 
 
+def r1_sealed(event: dict[str, Any], previous_session: str) -> bool:
+    metrics = event["metrics"]
+    sealed = metrics.get("sealed") or []
+    cutoff = str(metrics.get("decision_deadline") or "")[11:19] or "09:00:00"
+    status_ok = event["outcome"] == "OK" or (
+        event["outcome"] == "DEGRADED" and event.get("reason") == "sealed_from_broker"
+    )
+    return bool(
+        status_ok and sealed and sealed[-1] == previous_session
+        and str(metrics.get("sealed_at") or "")[11:19] < cutoff
+        and len(str(metrics.get("sealed_at") or "")) >= 19
+    )
+
+
 def r2_status(event: dict[str, Any] | None) -> str:
     if event is None:
         return "FAIL"
@@ -224,12 +238,7 @@ if WIN in ("OPEN", "EOD"):
         else:
             m = mo["metrics"]
             sealed = m.get("sealed") or []
-            ok = (
-                mo["outcome"] == "OK"
-                and bool(sealed)
-                and sealed[-1] == P
-                and str(m.get("sealed_at", "9"))[11:16] < "09:00"
-            )  # catch-up seals list several sessions
+            ok = r1_sealed(mo, P)
             elapsed = m.get("elapsed_s")
             breach, margin_min = budget_breach(elapsed, m.get("sealed_at"), D, AlertPolicy())
             verdict = "FAIL" if not ok else ("WARN" if breach else "PASS")
@@ -241,6 +250,8 @@ if WIN in ("OPEN", "EOD"):
                 sealed=m.get("sealed"),
                 sealed_at=str(m.get("sealed_at"))[11:19],
                 wait_s=round(m.get("wait_s", 0)),
+                poll_errors=m.get("poll_errors", "-"),
+                broker_seal_refused=m.get("broker_seal_refused", "-"),
                 build_s=round(m.get("build_s", 0)),
                 elapsed_s=round(elapsed) if isinstance(elapsed, int | float) else "-",
                 seal_margin_min=margin_min if margin_min is not None else "-",

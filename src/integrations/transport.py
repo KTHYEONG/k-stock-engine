@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 import requests
 
@@ -27,6 +27,10 @@ _DEFAULT_RETRY_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 50
 _LOG = logging.getLogger(__name__)
 
 ClassifyHook = Callable[[requests.Response], None]
+
+
+class _RedirectOptions(TypedDict, total=False):
+    allow_redirects: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +190,7 @@ class HttpTransport:
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
         host_pacer: HostSlotGate | None = None,
+        remaining_seconds: Callable[[], float] | None = None,
     ) -> None:
         self._provider = provider
         self._base_url = base_url.rstrip("/")
@@ -197,6 +202,7 @@ class HttpTransport:
         self._sleep = sleep
         self._monotonic = monotonic
         self._host_pacer = host_pacer
+        self._remaining_seconds = remaining_seconds
         self._pace_lock = threading.Lock()
         self._last_attempt: float | None = None
 
@@ -204,13 +210,13 @@ class HttpTransport:
     def provider(self) -> str:
         return self._provider
 
-    def _pace(self) -> None:
-        self._pace_local()
+    def _pace(self, endpoint: str = "", previous_error: ProviderRetryableError | None = None) -> None:
+        self._pace_local(endpoint, previous_error)
         # Host slot last, so the reserved slot is the moment closest to the send.
         if self._host_pacer is not None:
             self._host_pacer.wait_turn()
 
-    def _pace_local(self) -> None:
+    def _pace_local(self, endpoint: str, previous_error: ProviderRetryableError | None) -> None:
         if self._min_interval <= 0:
             with self._pace_lock:
                 self._last_attempt = self._monotonic()
@@ -220,6 +226,12 @@ class HttpTransport:
             if self._last_attempt is not None:
                 wait = self._min_interval - (now - self._last_attempt)
                 if wait > 0:
+                    if self._remaining_seconds is not None and self._remaining_seconds() <= wait:
+                        if previous_error is not None:
+                            raise previous_error
+                        raise ProviderRetryableError(
+                            "request budget exhausted before pacing", provider=self._provider, endpoint=endpoint,
+                        )
                     self._sleep(wait)
             self._last_attempt = self._monotonic()
 
@@ -239,10 +251,26 @@ class HttpTransport:
             self._provider, endpoint, attempt + 1, cause,
         )
 
-    def _sleep_before_retry(self, *, attempt: int, retry_after: float | None) -> None:
+    def _request_timeout(self, endpoint: str, previous_error: ProviderRetryableError | None) -> float | tuple[float, float]:
+        if self._remaining_seconds is None:
+            return self._timeout
+        remaining = self._remaining_seconds()
+        if remaining <= 0:
+            if previous_error is not None:
+                raise previous_error
+            raise ProviderRetryableError("request budget exhausted", provider=self._provider, endpoint=endpoint)
+        # requests has separate connect and read timeouts. The morning poll supervisor also limits total wall time.
+        limit = min(self._timeout, remaining / 2)
+        return (limit, limit)
+
+    def _sleep_before_retry(
+        self, *, attempt: int, retry_after: float | None, error: ProviderRetryableError,
+    ) -> None:
         delay = self._backoff(attempt)
         if retry_after is not None and retry_after > delay:
             delay = retry_after
+        if self._remaining_seconds is not None and self._remaining_seconds() <= delay:
+            raise error
         if delay > 0:
             self._sleep(delay)
 
@@ -261,13 +289,17 @@ class HttpTransport:
         url = f"{self._base_url}/{endpoint.lstrip('/')}"
         last_error: ProviderRetryableError | None = None
         for attempt in range(self._retry.max_attempts):
+            if self._remaining_seconds is not None:
+                self._request_timeout(endpoint, last_error)
             if self._quota is not None:
                 self._quota.acquire(endpoint=endpoint)
-            self._pace()
+            self._pace(endpoint, last_error)
+            timeout = self._request_timeout(endpoint, last_error)
+            redirect: _RedirectOptions = {} if self._remaining_seconds is None else {"allow_redirects": False}
             try:
                 if method == "GET":
                     response = self._session.get(
-                        url, params=dict(params or {}), headers=dict(headers or {}), timeout=self._timeout
+                        url, params=dict(params or {}), headers=dict(headers or {}), timeout=timeout, **redirect
                     )
                 elif form_body is not None:
                     response = self._session.post(
@@ -275,7 +307,8 @@ class HttpTransport:
                         params=dict(params or {}),
                         data=dict(form_body),
                         headers=dict(headers or {}),
-                        timeout=self._timeout,
+                        timeout=timeout,
+                        **redirect,
                     )
                 else:
                     response = self._session.post(
@@ -283,7 +316,8 @@ class HttpTransport:
                         params=dict(params or {}),
                         json=dict(json_body) if json_body is not None else None,  # type: ignore[arg-type]
                         headers=dict(headers or {}),
-                        timeout=self._timeout,
+                        timeout=timeout,
+                        **redirect,
                     )
             except requests.exceptions.RequestException as exc:
                 # reason: adapter boundary — requests transport failure has no status to classify.
@@ -296,18 +330,19 @@ class HttpTransport:
                     self._log_failed(endpoint=endpoint, attempt=attempt, cause=type(exc).__name__)
                     raise last_error from exc
                 self._log_retry(endpoint=endpoint, attempt=attempt, cause=type(exc).__name__)
-                self._sleep_before_retry(attempt=attempt, retry_after=None)
+                last_error.__cause__ = exc
+                self._sleep_before_retry(attempt=attempt, retry_after=None, error=last_error)
                 continue
             if response.status_code == 200:
                 if classify is not None:
                     try:
                         classify(response)
-                    except ProviderRetryableError:
+                    except ProviderRetryableError as exc:
                         if attempt + 1 >= self._retry.max_attempts:
                             self._log_failed(endpoint=endpoint, attempt=attempt, cause="classify")
                             raise
                         self._log_retry(endpoint=endpoint, attempt=attempt, cause="classify")
-                        self._sleep_before_retry(attempt=attempt, retry_after=None)
+                        self._sleep_before_retry(attempt=attempt, retry_after=None, error=exc)
                         continue
                     except ProviderQuotaExhaustedError:
                         if self._quota is not None:
@@ -321,12 +356,12 @@ class HttpTransport:
             if error_classify is not None:
                 try:
                     error_classify(response)
-                except ProviderRetryableError:
+                except ProviderRetryableError as exc:
                     if attempt + 1 >= self._retry.max_attempts:
                         self._log_failed(endpoint=endpoint, attempt=attempt, cause="classify")
                         raise
                     self._log_retry(endpoint=endpoint, attempt=attempt, cause="classify")
-                    self._sleep_before_retry(attempt=attempt, retry_after=None)
+                    self._sleep_before_retry(attempt=attempt, retry_after=None, error=exc)
                     continue
                 except (ProviderTerminalError, ProviderQuotaExhaustedError):
                     raise
@@ -344,7 +379,7 @@ class HttpTransport:
                     self._log_failed(endpoint=endpoint, attempt=attempt, cause=cause)
                     raise last_error
                 self._log_retry(endpoint=endpoint, attempt=attempt, cause=cause)
-                self._sleep_before_retry(attempt=attempt, retry_after=retry_after)
+                self._sleep_before_retry(attempt=attempt, retry_after=retry_after, error=last_error)
                 continue
             if 400 <= response.status_code < 500:
                 raise ProviderTerminalError(
