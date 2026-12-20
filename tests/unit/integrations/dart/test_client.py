@@ -86,7 +86,7 @@ def test_pace_delegates_to_transport() -> None:
 
     client = DartApiClient(api_key="key", quota_provider="OpenDART", min_interval=0.0)
     calls: list[None] = []
-    client._transport._pace = lambda: calls.append(None)  # type: ignore[method-assign]
+    client._transport._pace = lambda *_: calls.append(None)  # type: ignore[method-assign]
 
     client._pace()
 
@@ -713,7 +713,7 @@ def test_load_corp_code_records_is_ledgered_and_paced(tmp_path, monkeypatch) -> 
         tmp_path, monkeypatch, responses=[SimpleNamespace(status_code=200, content=buf.getvalue())]
     )
     paces: list[None] = []
-    monkeypatch.setattr(client._transport, "_pace", lambda: paces.append(None))
+    monkeypatch.setattr(client._transport, "_pace", lambda *_: paces.append(None))
 
     records = client.load_corp_code_records()
 
