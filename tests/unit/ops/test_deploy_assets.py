@@ -1308,3 +1308,11 @@ def test_flag_cache_probe_uses_missing_sessions_not_count_delta() -> None:
     assert coverage_ok([])
     assert not coverage_ok(["2026-12-17"])
     assert not coverage_ok(None)
+
+
+def test_r3_treats_collection_backlog_as_warn() -> None:
+    r3_status = _probe_fn("r3_status")
+    assert r3_status("DEGRADED", "incomplete:dart_disclosures", True, True) == "WARN"
+    assert r3_status("OK", "-", True, True) == "PASS"
+    assert r3_status("OK", "-", True, False) == "WARN"
+    assert r3_status("DEGRADED", "blocked_on_dart_facts", True, True) == "FAIL"

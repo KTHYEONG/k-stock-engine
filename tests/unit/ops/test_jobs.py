@@ -4643,3 +4643,39 @@ def test_late_retry_only_uses_isolated_poll_before_cutoff(tmp_path, monkeypatch,
     monkeypatch.setattr(jobs, "_data_session_present", lambda *args: False)
     monkeypatch.setattr(jobs, "_isolated_krx_poll", _raiser(error() if error else AssertionError("no polling in reserve")))
     assert morning_late(tmp_path, today=DAY, now=clock.now) == jobs.DEFERRED_EXIT
+
+
+def _pending_report(blocking: str | None, degraded: tuple[str, ...], pending_left: int) -> SimpleNamespace:
+    collection = (
+        {"job": "dart_disclosures", "status": "complete", "done": 3, "pending_left": pending_left, "requests_used": 3},
+        {"job": "dart_facts", "status": "complete", "done": 2, "pending_left": 0, "requests_used": 2},
+        {"job": "kis_investor_flow", "status": "complete", "done": 0, "pending_left": None, "requests_used": 0},
+    )
+    return SimpleNamespace(blocking_job=blocking, degraded_jobs=degraded, planned=["a"], built=["a"],
+                           collection=collection)
+
+
+@pytest.mark.parametrize(
+    ("blocking", "degraded", "pending_left", "outcome", "reason", "code"),
+    [
+        (None, (), 1, "DEGRADED", "incomplete:dart_disclosures", 0),
+        (None, (), 0, "OK", "", 0),
+        (None, ("kind_notice_search",), 1, "DEGRADED", "optional:kind_notice_search", 0),
+        ("dart_facts", (), 1, "DEGRADED", "blocked on dart_facts", 1),
+    ],
+)
+def test_collect_eve_surfaces_collection_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocking: str | None, degraded: tuple[str, ...],
+    pending_left: int, outcome: str, reason: str, code: int,
+) -> None:
+    from src.data import pipeline_graph as graph
+
+    _trading(monkeypatch, True)
+    _healthy_guard(monkeypatch)
+    monkeypatch.setattr(jobs, "_run_refresh", lambda *a, **k: _pending_report(blocking, degraded, pending_left))
+    monkeypatch.setattr(graph, "warm_daily_flag_cache", lambda ctx: (3, ()))
+    assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == code
+    event = json.loads((tmp_path / "ops/events/2026-10/2026-10-08.jsonl").read_text())
+    assert (event["outcome"], event["reason"]) == (outcome, reason)
+    expected = {"dart_disclosures": pending_left} if pending_left else None
+    assert event["metrics"].get("collection_pending") == expected

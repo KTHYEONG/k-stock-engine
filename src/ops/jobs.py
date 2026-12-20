@@ -192,6 +192,17 @@ def _collection_step_metrics(report: object, job: str) -> dict[str, object]:
     return {}
 
 
+def _collection_pending(report: object) -> dict[str, int]:
+    """``{job: pending_left}`` for collection steps that ended with a positive backlog, sorted by job."""
+    pending = {
+        str(item.get("job")): left
+        for item in getattr(report, "collection", ()) or ()
+        if isinstance(item, Mapping)
+        and isinstance(left := item.get("pending_left"), int) and not isinstance(left, bool) and left > 0
+    }
+    return dict(sorted(pending.items()))
+
+
 def _guard_headroom(data_root: Path) -> GuardRefused | None:
     try:
         require_headroom(
@@ -785,10 +796,12 @@ def collect_eve(data_root: Path, *, today: date, now: datetime) -> int:
     blocking = getattr(report, "blocking_job", None)
     degraded = list(getattr(report, "degraded_jobs", ()) or ())
     industry = _collection_step_metrics(report, "kis_industry")
+    backlog = _collection_pending(report)
+    pending: dict[str, object] = {"collection_pending": backlog} if backlog else {}
     if blocking is not None:
         _record(
             root, "collect_eve", "DEGRADED", today, moment, reason=f"blocked on {blocking}"[:300],
-            metrics={"blocking_job": str(blocking), "degraded_jobs": degraded, **industry, **catchup},
+            metrics={"blocking_job": str(blocking), "degraded_jobs": degraded, **industry, **pending, **catchup},
         )
         return 1
     planned = list(getattr(report, "planned", ()))
@@ -810,7 +823,7 @@ def collect_eve(data_root: Path, *, today: date, now: datetime) -> int:
         _record(
             root, "collect_eve", "DEGRADED", today, moment, reason=unresolved[:300],
             metrics={"planned": len(planned), "built": len(built), "peak_rss_mb": _peak_rss_mb(),
-                      "node_peak_rss_mb": node_peaks, **warm_metrics, **industry, **catchup},
+                      "node_peak_rss_mb": node_peaks, **warm_metrics, **industry, **pending, **catchup},
         )
         return 1
     if degraded:
@@ -819,7 +832,7 @@ def collect_eve(data_root: Path, *, today: date, now: datetime) -> int:
             reason=f"optional:{','.join(degraded)}"[:300],
             metrics={"degraded_jobs": degraded, "planned": len(planned), "built": len(built),
                       "peak_rss_mb": _peak_rss_mb(), "node_peak_rss_mb": node_peaks,
-                      **warm_metrics, **industry, **catchup},
+                      **warm_metrics, **industry, **pending, **catchup},
         )
         return 0
     if warm_error is not None:
@@ -827,7 +840,16 @@ def collect_eve(data_root: Path, *, today: date, now: datetime) -> int:
             root, "collect_eve", "DEGRADED", today, moment, reason="flag_cache_warm_failed",
             metrics={"planned": len(planned), "built": len(built),
                       "peak_rss_mb": _peak_rss_mb(), "node_peak_rss_mb": node_peaks,
-                      **warm_metrics, **industry, **catchup},
+                      **warm_metrics, **industry, **pending, **catchup},
+        )
+        return 0
+    if backlog:
+        _record(
+            root, "collect_eve", "DEGRADED", today, moment,
+            reason=f"incomplete:{','.join(backlog)}"[:300],
+            metrics={"planned": len(planned), "built": len(built),
+                      "peak_rss_mb": _peak_rss_mb(), "node_peak_rss_mb": node_peaks,
+                      **warm_metrics, **industry, **pending, **catchup},
         )
         return 0
     _record(

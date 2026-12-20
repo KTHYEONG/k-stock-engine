@@ -289,6 +289,16 @@ def flag_cache_coverage_ok(missing: Any) -> bool:
     return isinstance(missing, list) and not missing
 
 
+def r3_status(outcome: str, reason: str, clean: bool, coverage_ok: bool) -> str:
+    if outcome == "OK":
+        return "PASS" if clean and coverage_ok else "WARN"
+    if outcome == "DEGRADED" and (
+        reason.startswith(("optional:", "incomplete:")) or reason == "flag_cache_warm_failed"
+    ):
+        return "WARN"
+    return "FAIL"
+
+
 def collect_rows(cd: str) -> Any:
     e = last(cd, "collect_eve")
     prev = None
@@ -310,12 +320,7 @@ def collect_rows(cd: str) -> Any:
         )
         missing = m.get("flag_cache_missing_sessions")
         fc_ok = flag_cache_coverage_ok(missing)
-        if e["outcome"] == "OK":
-            st = "PASS" if clean and fc_ok else "WARN"
-        elif e["outcome"] == "DEGRADED" and (r.startswith("optional:") or r == "flag_cache_warm_failed"):
-            st = "WARN"
-        else:
-            st = "FAIL"
+        st = r3_status(e["outcome"], r, clean, fc_ok)
         out(
             "R3",
             st,
@@ -328,6 +333,7 @@ def collect_rows(cd: str) -> Any:
             flag_cache_missing=len(missing) if isinstance(missing, list) else "unknown",
             flag_cache_missing_sample=missing[:5] if isinstance(missing, list) else "-",
             kis_industry=(m.get("kis_industry") or {}).get("status"),
+            collection_pending=",".join(f"{k}:{v}" for k, v in (m.get("collection_pending") or {}).items()) or "-",
             silent_exit0=st == "WARN" and e["outcome"] == "DEGRADED",
         )
     e = last(cd, "collect_dbsec")

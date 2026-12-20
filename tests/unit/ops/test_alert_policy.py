@@ -70,6 +70,11 @@ def test_no_seal_text_never_claims_unconditional_morning_late_run() -> None:
     assert "오늘치 결정 체인과 섀도 원장(shadow ledger) 기록이 비어 있습니다" in body
     assert "늦은 봉인(late_seal)으로만 기록됩니다" in body
     assert "kse-morning.timer" in body
+    assert "08시 40분" in body
+    assert "08시 55분" in body
+    assert "읽기 전용" in body
+    assert "08시 39분 30초에 따로 시작" in body
+    assert "kse-morning-late를 다시 실행하세요" not in body
 
 
 def test_streak_text_follows_policy_threshold() -> None:

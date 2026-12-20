@@ -74,9 +74,9 @@ class PageText:
 PAGE_TEXT: Final[Mapping[IncidentKind, PageText]] = MappingProxyType({
     IncidentKind.NO_SEAL: PageText(
         summary="장전 매매 결정 미봉인",
-        what="오늘 장 시작 전 매매 결정이 봉인되지 않았습니다. 오늘치 결정 체인과 섀도 원장(shadow ledger) 기록이 비어 있습니다. 09시 이후 봉인은 늦은 봉인(late_seal)으로만 기록됩니다. 가장 흔한 원인은 08시 55분 마감까지 KRX 전일 데이터가 없던 경우(events의 morning reason=krx_absent_at_deadline)입니다.",
-        auto_action="늦은 봉인(morning-late)은 아침 봉인이 실패했을 때만 자동 실행됩니다. KRX 전일 데이터가 마감까지 없으면 늦은 봉인과 장전 동시호가 수집은 자동으로 건너뛰고 이 알림만 한 번 보냅니다. 결정이 없으므로 주문도 없습니다.",
-        next_step="kse-morning.timer가 오늘 실행됐는지, 오늘 events의 morning 및 morning_late 기록을 확인하세요. 그다음 kse-morning-late 로그에서 원인(KRX 지연, 결정 체인 손상, 메모리 부족 등)을 고친 뒤 kse-morning-late를 다시 실행하세요.",
+        what="오늘 장 시작 전 매매 결정이 봉인되지 않았습니다. 오늘치 결정 체인과 섀도 원장(shadow ledger) 기록이 비어 있습니다. 09시 이후 봉인은 늦은 봉인(late_seal)으로만 기록됩니다. KRX 전일 데이터 조회는 08시 40분에 끝나고, 08시 55분부터는 오늘 실행 세션의 새 결정을 만들지 않습니다(events의 morning reason=decision_deadline). 가장 흔한 원인은 08시 40분까지 KRX 전일 데이터가 없고 증권사 증거 대체 봉인도 거절된 경우(reason=krx_absent_at_deadline, broker_seal_refused 기록)입니다.",
+        auto_action="KRX 전일 데이터가 없으면 증권사 증거로 대체 봉인(sealed_from_broker)을 먼저 시도합니다. 늦은 봉인(morning-late)은 아침 봉인이 실패했을 때만 자동 실행됩니다. 08시 40분 이후에는 KRX를 다시 조회하지 않고 기존 증거와 증권사 게이트만 쓰며, 08시 55분이 지나면 새 결정을 거절합니다. KRX 부재나 마감 초과로 끝나면 늦은 봉인은 시작하지 않고 이 알림만 한 번 보냅니다. 장전 동시호가 수집(auction-open)은 봉인 여부와 상관없이 08시 39분 30초에 따로 시작합니다. 결정이 없으므로 주문도 없습니다.",
+        next_step="마감 원인 조사는 읽기 전용으로 하세요. kse-morning.timer가 오늘 실행됐는지, 오늘 events의 morning 및 morning_late 기록(reason, polls, poll_errors, krx_poll_cutoff, decision_deadline, broker_seal_refused)과 결정 체인을 확인하세요. 08시 55분 이후에 kse-morning-late를 다시 실행해도 오늘 결정은 만들어지지 않습니다. 원인(KRX 지연, 결정 체인 손상, 메모리 부족 등)을 고치고 다음 거래일 봉인을 확인하세요.",
     ),
     IncidentKind.PRESEAL_BLOCKED: PageText(
         summary="장전 봉인 사전 점검 실패",
