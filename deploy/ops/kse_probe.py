@@ -285,6 +285,10 @@ if WIN in ("OPEN", "EOD"):
             )
 
 
+def flag_cache_coverage_ok(missing: Any) -> bool:
+    return isinstance(missing, list) and not missing
+
+
 def collect_rows(cd: str) -> Any:
     e = last(cd, "collect_eve")
     prev = None
@@ -304,7 +308,8 @@ def collect_rows(cd: str) -> Any:
             and m.get("prune_unreadable", 0) == 0
             and "prune_error" not in m
         )
-        fc_ok = prev is None or m.get("flag_cache_sessions") == prev + 1
+        missing = m.get("flag_cache_missing_sessions")
+        fc_ok = flag_cache_coverage_ok(missing)
         if e["outcome"] == "OK":
             st = "PASS" if clean and fc_ok else "WARN"
         elif e["outcome"] == "DEGRADED" and (r.startswith("optional:") or r == "flag_cache_warm_failed"):
@@ -320,6 +325,8 @@ def collect_rows(cd: str) -> Any:
             built=f"{m.get('built')}/{m.get('planned')}",
             prune_failed=m.get("prune_failed"),
             flag_cache=f"{prev}->{m.get('flag_cache_sessions')}",
+            flag_cache_missing=len(missing) if isinstance(missing, list) else "unknown",
+            flag_cache_missing_sample=missing[:5] if isinstance(missing, list) else "-",
             kis_industry=(m.get("kis_industry") or {}).get("status"),
             silent_exit0=st == "WARN" and e["outcome"] == "DEGRADED",
         )

@@ -799,7 +799,8 @@ def collect_eve(data_root: Path, *, today: date, now: datetime) -> int:
 
     try:
         warm_ctx = build_refresh_context(resolve_data_runtime(data_root=root), decision_time=moment)
-        warm_metrics: dict[str, object] = {"flag_cache_sessions": int(warm_daily_flag_cache(warm_ctx))}
+        count, missing = warm_daily_flag_cache(warm_ctx)
+        warm_metrics: dict[str, object] = {"flag_cache_sessions": count, "flag_cache_missing_sessions": list(missing)}
         warm_error: str | None = None
     except Exception as exc:
         warm_metrics = {"flag_cache_error": type(exc).__name__}

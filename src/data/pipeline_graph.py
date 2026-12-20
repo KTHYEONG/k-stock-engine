@@ -439,11 +439,21 @@ def _parse_cache_path(ctx: RefreshContext, namespace: str) -> Path:
     return ctx.runtime.workspace.state_root / "cache" / f"parse_{namespace}.sqlite"
 
 
-def warm_daily_flag_cache(ctx: RefreshContext) -> int:
-    """Populate the daily admin-flag cache from Bronze daily pages; returns covered session count."""
+def warm_daily_flag_cache(ctx: RefreshContext) -> tuple[int, tuple[str, ...]]:
+    """Populate the flag cache and report missing prior trading sessions."""
     from src.data.market_actions import _load_daily_flag_rows
 
-    return len(_load_daily_flag_rows(ctx.catalog, _build_calendar(ctx), flag_cache=_daily_flag_cache_path(ctx)))
+    calendar = _build_calendar(ctx)
+    rows = _load_daily_flag_rows(ctx.catalog, calendar, flag_cache=_daily_flag_cache_path(ctx))
+    today = ctx.decision_time.astimezone(KRX_TZ).date()
+    missing = tuple(
+        day.isoformat()
+        for instant in calendar.sessions
+        if ctx.runtime.scope.evidence_start <= (day := instant.astimezone(KRX_TZ).date()) < today
+        and day not in rows
+    )
+    count = sum(ctx.runtime.scope.evidence_start <= day <= today for day in rows)
+    return count, missing
 
 
 def _build_market_actions(ctx: RefreshContext, inputs: Mapping[str, str]) -> PublishedDataset:

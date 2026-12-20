@@ -1682,7 +1682,7 @@ def test_warm_daily_flags_fills_and_reuses_shared_cache(
             payload_path=payload, retrieved_at=DECISION_TIME,
         )
     bronze_before = {path: path.read_bytes() for path in ctx.runtime.workspace.bronze_root.rglob("*") if path.is_file()}
-    assert graph.warm_daily_flag_cache(ctx) == 3
+    assert graph.warm_daily_flag_cache(ctx) == (3, ())
     cache = ctx.runtime.workspace.state_root / "cache" / "daily_admin_flags.parquet"
     assert cache.is_file()
     assert list(ctx.runtime.workspace.silver_root.iterdir()) == []
@@ -1694,7 +1694,7 @@ def test_warm_daily_flags_fills_and_reuses_shared_cache(
         pytest.fail("covered daily payload must be served from the warmed cache")
 
     monkeypatch.setattr(market_actions, "read_payload", unexpected_parse)
-    assert graph.warm_daily_flag_cache(ctx) == 3
+    assert graph.warm_daily_flag_cache(ctx) == (3, ())
     assert cache.stat().st_mtime_ns == stamp
     monkeypatch.setattr("src.data.jobs.universe.read_corp_code_bridge", lambda catalog: ({}, "bridge"))
     monkeypatch.setattr("src.config.load_provider_policy", lambda config: SimpleNamespace(
@@ -2883,3 +2883,19 @@ def test_collection_stops_before_next_step_when_krx_budget_expires(tmp_path: Pat
     report = run_collection_jobs(ctx, dry_run=False, emit=lambda _: None,
                                  steps=(("first", first), ("second", forbidden)))
     assert [step.job for step in report.steps] == ["first"]
+
+
+def test_warm_flags_reports_missing_within_scope_before_today(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+    import src.data.market_actions as actions
+    import src.data.pipeline_graph as graph
+    from src.core.time import SessionCalendar
+
+    ctx = _fixture_context(tmp_path)
+    dates = [date(2026, 9, day) for day in (10, 11, 14, 15)]
+    calendar = SessionCalendar(tuple(datetime.combine(day, datetime.min.time(), tzinfo=KRX_TZ) for day in dates))
+    ctx = replace(ctx, decision_time=datetime(2026, 9, 14, 18, 30, tzinfo=KRX_TZ),
+                  runtime=replace(ctx.runtime, scope=ctx.runtime.scope.model_copy(update={"evidence_start": date(2026, 9, 11)})))
+    monkeypatch.setattr(graph, "_build_calendar", lambda _: calendar)
+    monkeypatch.setattr(actions, "_load_daily_flag_rows", lambda *args, **kwargs: {dates[0]: {}, dates[2]: {}, dates[3]: {}})
+    assert graph.warm_daily_flag_cache(ctx) == (1, ("2026-09-11",))

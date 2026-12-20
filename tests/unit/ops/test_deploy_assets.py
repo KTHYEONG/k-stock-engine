@@ -1301,3 +1301,10 @@ def test_r1_requires_broker_seal_before_cutoff() -> None:
     assert not sealed(event, "2026-12-18")
     del event["metrics"]["decision_deadline"]
     assert sealed(event, "2026-12-18")
+
+
+def test_flag_cache_probe_uses_missing_sessions_not_count_delta() -> None:
+    coverage_ok = _probe_fn("flag_cache_coverage_ok")
+    assert coverage_ok([])
+    assert not coverage_ok(["2026-12-17"])
+    assert not coverage_ok(None)

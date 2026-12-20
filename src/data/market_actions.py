@@ -35,7 +35,7 @@ from src.data.kind_notices import (
     require_kind_coverage,
 )
 from src.data.payload_store import read_payload
-from src.data.receipt_catalog import ReceiptCatalog
+from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
 from src.data.session_index import SessionIndex
 
 __all__ = [
@@ -48,7 +48,7 @@ __all__ = [
     "materialize_market_actions",
 ]
 
-REVISION = "market-actions-v10"
+REVISION = "market-actions-v11"
 
 _LOG = logging.getLogger(__name__)
 
@@ -185,7 +185,8 @@ def daily_flags_source_digest(catalog: ReceiptCatalog, calendar: SessionCalendar
     """Stable digest of the daily-market Bronze pages the flag reader consumes."""
     keys = {session.astimezone(KRX_TZ).date().isoformat() for session in calendar.sessions}
     entries = catalog.latest(source=KRX_DAILY_MARKET_SOURCE, natural_keys=keys)
-    return dataset_digest([entries[key].content_hash for key in sorted(entries)])
+    return dataset_digest([entries[key].content_hash for key in sorted(entries)
+                           if entries[key].status is EvidenceStatus.SUCCESS])
 
 
 def corp_bridge_digest(bridge: Mapping[str, str]) -> str:
@@ -235,7 +236,7 @@ def _load_daily_flag_rows(
     dirty = False
     for day in sessions:
         entry = entries.get(day.isoformat())
-        if entry is None:
+        if entry is None or entry.status is not EvidenceStatus.SUCCESS:
             continue
         hit = cached.get(day)
         if hit is not None and hit[0] == entry.content_hash:
@@ -268,7 +269,7 @@ def _load_daily_flag_rows(
             flagged = str(record.get("SECT_TP_NM") or "").strip() in _ADMIN_FLAG_VALUES
             flags[ticker] = flags.get(ticker, False) or flagged
         by_session[day] = flags
-    if flag_cache is not None and (dirty or not Path(flag_cache).is_file()):
+    if flag_cache is not None and (dirty or set(cached) != set(by_session) or not Path(flag_cache).is_file()):
         _write_flag_cache(
             flag_cache,
             {

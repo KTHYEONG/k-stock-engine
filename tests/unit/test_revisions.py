@@ -45,7 +45,7 @@ _FROZEN: tuple[tuple[object, str, object], ...] = (
     (investor_flow_kis_supplement, "REVISION", "kis-investor-trade-net-shares-supplement-v2"),
     (industry_silver, "REVISION", "kis-industry-classification-v2"),
     (market_panel, "REVISION", "krx-market-panel-v4"),
-    (market_actions, "REVISION", "market-actions-v10"),
+    (market_actions, "REVISION", "market-actions-v11"),
     (cash_series_silver, "REVISION", "krx-cash-series-v1"),
     (ordinary_universe, "REVISION", "krx-ordinary-equity-v1"),
     (reference_benchmarks, "REVISION", "reference-benchmarks-v1"),

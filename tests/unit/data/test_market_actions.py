@@ -1601,7 +1601,7 @@ def test_materialised_dataset_id_unchanged(tmp_path: Path) -> None:
         bridge=_bridge(),
         kind_keywords=(), kind_max_stale_sessions=5, kind_coverage_start=date(2024, 1, 2),
     )
-    assert load_manifest(path).dataset_id == "market_actions_9dc417301c11e282"
+    assert load_manifest(path).dataset_id == "market_actions_e0f962bfeac315fd"
 
 
 def _relay_search_item(keyword: str, start: str, end: str, rows: list):  # type: ignore[no-untyped-def]
@@ -1752,3 +1752,32 @@ def test_kind_display_name_conflict_across_windows_still_builds(tmp_path: Path) 
     kind_rows = read_dataset(path).collect().filter(pl.col("source") == "kind")
     assert kind_rows.height == 1
     assert kind_rows.to_dicts()[0]["kind"] == MarketActionKind.DELISTING_DECIDED.value
+
+
+def test_flag_cache_removes_empty_receipt_and_accepts_backfill(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from src.data.market_actions import _load_daily_flag_rows, _read_flag_cache, _write_flag_cache
+    from src.data.receipt_catalog import EvidenceStatus
+
+    runtime = _runtime(tmp_path)
+    first, second, third = date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)
+    _publish_daily(runtime, session=first, records=[{"ISU_SRT_CD": "005930"}])
+    catalog = _catalog(runtime)
+    entry = catalog.latest(source="krx_daily_market", natural_keys={first.isoformat()})[first.isoformat()]
+    cache = tmp_path / "flags.parquet"
+    _write_flag_cache(cache, {first: (entry.content_hash, {"005930": False}), second: ("empty", {})})
+
+    class Catalog:
+        def latest(self, **kwargs):
+            return {first.isoformat(): entry, second.isoformat(): SimpleNamespace(status=EvidenceStatus.EMPTY)}
+
+    calendar = _calendar(first, second, third)
+    from src.data.market_actions import daily_flags_source_digest
+
+    assert daily_flags_source_digest(Catalog(), calendar) == daily_flags_source_digest(catalog, calendar)
+    assert set(_load_daily_flag_rows(Catalog(), calendar, flag_cache=cache)) == {first}
+    assert set(_read_flag_cache(cache)) == {first}
+    _publish_daily(runtime, session=second, records=[{"ISU_SRT_CD": "005930"}])
+    assert set(_load_daily_flag_rows(_catalog(runtime), calendar, flag_cache=cache)) == {first, second}
+    assert set(_read_flag_cache(cache)) == {first, second}

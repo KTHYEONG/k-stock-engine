@@ -371,7 +371,7 @@ def test_cascade_regression_2026_12_03(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(jobs, "_poll_krx_once", _poll)
     monkeypatch.setattr(jobs, "_run_refresh", _run)
     monkeypatch.setattr(pipeline_graph, "build_refresh_context", lambda runtime, **kwargs: None)
-    monkeypatch.setattr(pipeline_graph, "warm_daily_flag_cache", lambda ctx: 0)
+    monkeypatch.setattr(pipeline_graph, "warm_daily_flag_cache", lambda ctx: (0, ()))
     records = _capture_records(monkeypatch)
     assert collect_eve(tmp_path, today=today, now=datetime(2026, 12, 3, 18, 30, tzinfo=KRX_TZ)) == 0
     assert order == ["poll", "catchup", "collect"]
@@ -1583,11 +1583,11 @@ def test_collect_eve_warm_cache_metrics(
     monkeypatch.setattr(jobs, "_run_refresh", lambda *a, **k: _collect_report(None, degraded))
     contexts: list[graph.RefreshContext] = []
 
-    def warm(ctx: graph.RefreshContext) -> int:
+    def warm(ctx: graph.RefreshContext) -> tuple[int, tuple[str, ...]]:
         contexts.append(ctx)
         if fails:
             raise PITDataError("private payload details")
-        return 3
+        return 3, ("2026-10-07",)
 
     monkeypatch.setattr(graph, "warm_daily_flag_cache", warm)
     assert collect_eve(tmp_path, today=DAY, now=_morning_now()) == 0
@@ -1601,6 +1601,7 @@ def test_collect_eve_warm_cache_metrics(
     )
     assert event["metrics"].get("flag_cache_error") == ("PITDataError" if fails else None)
     assert event["metrics"].get("flag_cache_sessions") == (None if fails else 3)
+    assert event["metrics"].get("flag_cache_missing_sessions") == (None if fails else ["2026-10-07"])
     assert "private payload details" not in json.dumps(event)
 
 
