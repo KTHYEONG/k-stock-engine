@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -22,7 +22,9 @@ __all__ = [
     "EvaluationEvidence",
     "EvaluationPolicy",
     "ReportCard",
+    "ScreenCard",
     "build_report_card",
+    "build_screen_card",
 ]
 
 
@@ -324,23 +326,10 @@ def _integrity_checks(evidence: EvaluationEvidence) -> tuple[CheckResult, ...]:
     return tuple(checks)
 
 
-def build_report_card(
-    evidence: EvaluationEvidence,
-    policy: EvaluationPolicy,
-    *,
-    spec_hash: str,
-    run_id: str,
-    protocol_id: str,
-) -> ReportCard:
-    """Compute J on the stress stream with the lower objective quantile, guards on that same stream, and
-    diagnostics from the base stream.
-
-    Integrity checks (blocking): ``perturbation_mismatches == 0``; every outcome has
-    ``len(log_returns) == len(sessions)`` and finite values.
-    Guards (blocking): ``P(MDD < ruin_mdd_limit) ≤ max_p_ruin``; ``P(g ≤ 0) ≤ max_p_growth_le_zero``.
-    """
-    if not evidence.sessions:
-        raise ValueError("evidence sessions must be non-empty")
+def _objective_and_guards(
+    stress_slippage: LedgerOutcome, stress_delay: LedgerOutcome, policy: EvaluationPolicy
+) -> tuple[float, str, tuple[CheckResult, ...]]:
+    """J on the stress stream with the lower objective quantile, plus the two survival guards on that stream."""
     spy = int(policy.sessions_per_year)
     limits = tuple(float(v) for v in policy.report_mdd_limits)
     ruin = float(policy.ruin_mdd_limit)
@@ -361,8 +350,8 @@ def build_report_card(
         except ValueError:
             return None
 
-    slip_profile = _stress_profile(evidence.stress_slippage)
-    delay_profile = _stress_profile(evidence.stress_delay)
+    slip_profile = _stress_profile(stress_slippage)
+    delay_profile = _stress_profile(stress_delay)
     slip_q = float(slip_profile.g_quantile) if slip_profile is not None else math.nan
     delay_q = float(delay_profile.g_quantile) if delay_profile is not None else math.nan
     if math.isnan(slip_q):
@@ -396,8 +385,14 @@ def build_report_card(
             passed=math.isfinite(p_zero) and p_zero <= float(policy.max_p_growth_le_zero),
         ),
     )
+    return objective_j, chosen_name, guards
 
-    base_logs = np.asarray(evidence.base.log_returns, dtype=np.float64).ravel()
+
+def _base_metrics(base: LedgerOutcome, policy: EvaluationPolicy) -> dict[str, float]:
+    """Base-stream metrics that depend only on the base outcome and the policy."""
+    spy = int(policy.sessions_per_year)
+    limits = tuple(float(v) for v in policy.report_mdd_limits)
+    base_logs = np.asarray(base.log_returns, dtype=np.float64).ravel()
     g, cagr, vol, sharpe, mdd, calmar = _point_stats(base_logs, sessions_per_year=spy)
     underwater = _longest_underwater(base_logs)
     try:
@@ -426,23 +421,15 @@ def build_report_card(
         "calmar": calmar,
         "max_underwater_sessions": underwater,
         "g_median_5y": g_median,
-        "avg_stock_exposure": float(evidence.base.avg_stock_exposure),
-        "avg_margin_share": float(evidence.base.avg_margin_share),
-        "avg_inverse_share": float(evidence.base.avg_inverse_share),
-        "turnover_per_year": float(evidence.base.turnover_per_year),
-        "beta_to_index": _ols_beta(
-            base_logs, np.asarray(evidence.index_log_returns, dtype=np.float64).ravel()
-        ),
-        "fast_sim_gap": float(evidence.fast_sim_growth)
-        - _stock_only_growth(
-            np.asarray(evidence.unhedged.stock_book_returns, dtype=np.float64).ravel(),
-            sessions_per_year=spy,
-        ),
+        "avg_stock_exposure": float(base.avg_stock_exposure),
+        "avg_margin_share": float(base.avg_margin_share),
+        "avg_inverse_share": float(base.avg_inverse_share),
+        "turnover_per_year": float(base.turnover_per_year),
     }
     for lim, prob in p_mdd_map.items():
         metrics[f"p_mdd_below_{lim}"] = float(prob)
-    mean_nav = _mean_nav(int(evidence.base.capital_krw), base_logs)
-    journal = dict(evidence.base.journal_totals_krw or {})
+    mean_nav = _mean_nav(int(base.capital_krw), base_logs)
+    journal = dict(base.journal_totals_krw or {})
     n_sessions = int(base_logs.size)
     for kind in sorted(journal):
         total = float(journal[kind])
@@ -450,21 +437,62 @@ def build_report_card(
             metrics[f"cost_{kind}_per_year"] = math.nan
         else:
             metrics[f"cost_{kind}_per_year"] = float(total / mean_nav * spy / n_sessions)
+    return metrics
 
-    sessions = list(evidence.sessions)
+
+def _yearly_growth(
+    sessions: Sequence[date], base_logs: NDArray[np.float64], *, sessions_per_year: int
+) -> tuple[dict[int, float], dict[int, int]]:
+    """Per-year growth of the base stream and per-year session counts over the aligned prefix."""
     usable = min(len(sessions), int(base_logs.size))
-    yearly: dict[int, float] = {}
     counts: dict[int, int] = {}
     for idx in range(usable):
         counts[sessions[idx].year] = counts.get(sessions[idx].year, 0) + 1
+    yearly: dict[int, float] = {}
     for year in sorted({day.year for day in sessions}):
         idxs = [i for i in range(usable) if sessions[i].year == year]
         if not idxs:
             yearly[year] = math.nan
         else:
-            yearly[year] = _finite_growth(base_logs[idxs], sessions_per_year=spy)
+            yearly[year] = _finite_growth(base_logs[idxs], sessions_per_year=sessions_per_year)
+    return yearly, counts
+
+
+def build_report_card(
+    evidence: EvaluationEvidence,
+    policy: EvaluationPolicy,
+    *,
+    spec_hash: str,
+    run_id: str,
+    protocol_id: str,
+) -> ReportCard:
+    """Compute J on the stress stream with the lower objective quantile, guards on that same stream, and
+    diagnostics from the base stream.
+
+    Integrity checks (blocking): ``perturbation_mismatches == 0``; every outcome has
+    ``len(log_returns) == len(sessions)`` and finite values.
+    Guards (blocking): ``P(MDD < ruin_mdd_limit) ≤ max_p_ruin``; ``P(g ≤ 0) ≤ max_p_growth_le_zero``.
+    """
+    if not evidence.sessions:
+        raise ValueError("evidence sessions must be non-empty")
+    spy = int(policy.sessions_per_year)
+    objective_j, chosen_name, guards = _objective_and_guards(evidence.stress_slippage, evidence.stress_delay, policy)
+
+    base_logs = np.asarray(evidence.base.log_returns, dtype=np.float64).ravel()
+    metrics = _base_metrics(evidence.base, policy)
+    metrics["beta_to_index"] = _ols_beta(
+        base_logs, np.asarray(evidence.index_log_returns, dtype=np.float64).ravel()
+    )
+    metrics["fast_sim_gap"] = float(evidence.fast_sim_growth) - _stock_only_growth(
+        np.asarray(evidence.unhedged.stock_book_returns, dtype=np.float64).ravel(),
+        sessions_per_year=spy,
+    )
+
+    sessions = list(evidence.sessions)
+    yearly, counts = _yearly_growth(sessions, base_logs, sessions_per_year=spy)
     for year, count in counts.items():
         metrics[f"sessions_{year}"] = float(count)
+    usable = min(len(sessions), int(base_logs.size))
 
     index_arr = np.asarray(evidence.index_log_returns, dtype=np.float64).ravel()
     index_usable = min(len(sessions), int(index_arr.size), usable)
@@ -540,4 +568,61 @@ def build_report_card(
         breakeven_ticks=breakeven,
         controls=controls,
         recent=recent,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenCard:
+    """Exploratory screen metrics on the report-card core; carries no integrity, digest or pass verdict."""
+
+    spec_hash: str
+    screen_id: str
+    run_id: str
+    start: date
+    end: date
+    objective_j: float
+    objective_stream: str
+    guards: tuple[CheckResult, ...]
+    metrics: Mapping[str, float]
+    yearly_growth: Mapping[int, float]
+
+
+def build_screen_card(
+    *,
+    sessions: Sequence[date],
+    base: LedgerOutcome,
+    stress_slippage: LedgerOutcome,
+    stress_delay: LedgerOutcome,
+    policy: EvaluationPolicy,
+    spec_hash: str,
+    screen_id: str,
+    run_id: str,
+) -> ScreenCard:
+    """Screen card from the base and stress streams; raises ValueError on empty sessions or a stream that is
+    misaligned to ``sessions`` or non-finite."""
+    if not sessions:
+        raise ValueError("evidence sessions must be non-empty")
+    # A screen has no integrity verdict, so the stream checks evaluate reports as integrity_* fail closed here.
+    for name, outcome in (("base", base), ("stress_slippage", stress_slippage), ("stress_delay", stress_delay)):
+        logs = np.asarray(outcome.log_returns, dtype=np.float64).ravel()
+        if logs.size != len(sessions) or not bool(np.all(np.isfinite(logs))):
+            raise ValueError(f"screen stream {name} is not aligned to the window or has non-finite returns")
+    spy = int(policy.sessions_per_year)
+    objective_j, chosen_name, guards = _objective_and_guards(stress_slippage, stress_delay, policy)
+    base_logs = np.asarray(base.log_returns, dtype=np.float64).ravel()
+    metrics = _base_metrics(base, policy)
+    yearly, counts = _yearly_growth(sessions, base_logs, sessions_per_year=spy)
+    for year, count in counts.items():
+        metrics[f"sessions_{year}"] = float(count)
+    return ScreenCard(
+        spec_hash=spec_hash,
+        screen_id=screen_id,
+        run_id=run_id,
+        start=sessions[0],
+        end=sessions[-1],
+        objective_j=objective_j,
+        objective_stream=chosen_name,
+        guards=guards,
+        metrics=metrics,
+        yearly_growth=yearly,
     )

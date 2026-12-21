@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import logging
@@ -36,7 +37,9 @@ from src.research.evaluation import (
     EvaluationEvidence,
     EvaluationPolicy,
     ReportCard,
+    ScreenCard,
     build_report_card,
+    build_screen_card,
 )
 from src.research.hedge import (
     BetaNeutralOverlay,
@@ -76,6 +79,7 @@ __all__ = [
     "EvaluationRun",
     "Pipeline",
     "PipelineContext",
+    "ScreenRun",
     "StrategySpec",
     "load_strategy_spec",
     "strategy_spec_from_canonical_json",
@@ -535,6 +539,57 @@ def _corrupt_tail(source: NDArray[Any], cut: int, seed: int, name: str) -> NDArr
     return work
 
 
+_SCREEN_SCENARIOS: tuple[str, ...] = ("base", "stress_slippage", "stress_delay")
+
+
+def _finite_or_none(value: float) -> float | None:
+    return float(value) if math.isfinite(value) else None
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenRun:
+    """Screen output: the screen card plus the three streams it was computed from."""
+
+    card: ScreenCard
+    sessions: tuple[date, ...]
+    base: LedgerOutcome
+    stress_slippage: LedgerOutcome
+    stress_delay: LedgerOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluationSetup:
+    """Inputs every evaluate scenario shares, computed once per call."""
+
+    capital: int
+    spy: int
+    sessions: list[date]
+    lo: int
+    hi: int
+    auth: WindowAuthorization
+    start: date
+    end: date
+    window_sessions: tuple[date, ...]
+    engine_hash: str
+    run_id: str
+    policy: EvaluationPolicy
+    market_arrays: MarketArrays
+    base_scores: NDArray[np.float64]
+    uni: NDArray[np.bool_]
+    uni_full: NDArray[np.bool_]
+    close_full: NDArray[np.float64]
+    executable: dict[int, NDArray[np.float64]]
+    delayed: dict[int, NDArray[np.float64]]
+    placebo_executable: dict[int, NDArray[np.float64]] | None
+    use_trend: bool
+    overlay_market: Any
+    derivatives: Any
+    stressed_derivatives: Any
+    unhedged_derivatives: Any
+    leg_derivatives: Mapping[str, Any] | None
+    delay_n: int
+
+
 class Pipeline:
     """Account-engine evaluation pipeline for one pre-registered spec."""
 
@@ -909,24 +964,8 @@ class Pipeline:
         state = bootstrap_state(spec, ctx.cube, sleeves, incumbents, lo=lo, last_row=hi)
         return combined, state
 
-    def evaluate(self, spec: StrategySpec, *, capital_krw: int | None = None) -> EvaluationRun:
-        """Evaluate one spec at ``capital_krw`` (default ``protocol.primary_capital_krw``) on the account engine
-        over [first session of scorer.first_test_year, data end] and write
-        ``<reports_root>/<spec_hash>_<run_id>.json``.
-
-        The data end is the last cube session on which the cash return and the futures-underlying level are
-        both finite: those series may lag the cube by a few sessions and the window ends where every input
-        exists. A hole earlier than that is an internal gap and raises before any scoring.
-
-        Runs (all through ``ctx.ledger_runner`` with ``cash_returns``, the beta-neutral overlay at offset 0,
-        and combined 5-sleeve stock targets): base; stress_slippage (extra stock slippage + hedge extra cost);
-        stress_delay (stock targets and overlay beta delayed by ``stress_delay_sessions``); one run per
-        ``cost_grid_ticks``; unhedged (hedge_ratio 0); placebo (same policy on seeded uniform scores over the
-        universe). Plus the account-level causal perturbation test, the index and equal-weight universe
-        benchmarks and the weight-simulator stock-only growth — every one of them at ``capital_krw``.
-
-        Raises: WindowError, PITDataError, ValueError (propagated, never swallowed).
-        """
+    def _evaluation_setup(self, spec: StrategySpec, capital_krw: int | None, *, placebo: bool) -> _EvaluationSetup:
+        """Shared evaluate inputs: stock targets and overlay/derivative configuration; placebo only when requested."""
         ctx = self._ctx
         protocol = ctx.protocol
         spy = int(protocol.sessions_per_year)
@@ -976,26 +1015,30 @@ class Pipeline:
         delay_n = int(scenarios.stress_delay_sessions)
         delayed = {row + delay_n: w for row, w in executable.items() if row + delay_n <= hi - 1}
 
-        placebo_scores = np.where(
-            np.asarray(uni, dtype=bool),
-            np.random.default_rng(int(scenarios.placebo_seed)).random(base_scores.shape),
-            np.nan,
-        )
-        placebo_executable = self._stock_targets(
-            spec=spec,
-            cube=ctx.cube,
-            panel=panel,
-            scores=placebo_scores,
-            universe=uni,
-            sessions=sessions,
-            lo=lo,
-            hi=hi,
-            capital=capital,
-        )
+        placebo_executable: dict[int, NDArray[np.float64]] | None = None
+        if placebo:
+            placebo_scores = np.where(
+                np.asarray(uni, dtype=bool),
+                np.random.default_rng(int(scenarios.placebo_seed)).random(base_scores.shape),
+                np.nan,
+            )
+            placebo_executable = self._stock_targets(
+                spec=spec,
+                cube=ctx.cube,
+                panel=panel,
+                scores=placebo_scores,
+                universe=uni,
+                sessions=sessions,
+                lo=lo,
+                hi=hi,
+                capital=capital,
+            )
         del panel
         _log_memory_phase("targets")
 
         use_trend = spec.trend_overlay is not None
+        stressed_derivatives: Any = None
+        unhedged_derivatives: Any = None
         if use_trend:
             assert spec.trend_overlay is not None
             assert ctx.trend_inputs is not None  # guaranteed by _data_end_row
@@ -1023,6 +1066,204 @@ class Pipeline:
             unhedged_derivatives = derivative_config(spec.hedge.model_copy(update={"hedge_ratio": 0.0}))
             leg_derivatives = None
 
+        return _EvaluationSetup(
+            capital=capital,
+            spy=spy,
+            sessions=sessions,
+            lo=lo,
+            hi=hi,
+            auth=auth,
+            start=start,
+            end=end,
+            window_sessions=window_sessions,
+            engine_hash=engine_hash,
+            run_id=run_id,
+            policy=policy,
+            market_arrays=market_arrays,
+            base_scores=base_scores,
+            uni=uni,
+            uni_full=uni_full,
+            close_full=close_full,
+            executable=executable,
+            delayed=delayed,
+            placebo_executable=placebo_executable,
+            use_trend=use_trend,
+            overlay_market=overlay_market,
+            derivatives=derivatives,
+            stressed_derivatives=stressed_derivatives,
+            unhedged_derivatives=unhedged_derivatives,
+            leg_derivatives=leg_derivatives,
+            delay_n=delay_n,
+        )
+
+    def _scenario_outcome(
+        self, setup: _EvaluationSetup, spec: StrategySpec, name: str
+    ) -> tuple[LedgerOutcome, _RecordingOverlay | None]:
+        """One ledger run of scenario ``name``; the recorder is returned only for the ``base`` run."""
+        ctx = self._ctx
+        scenarios = ctx.protocol.scenarios
+        use_trend = setup.use_trend
+        delay_n = setup.delay_n
+        overlay_market = setup.overlay_market
+        derivatives = setup.derivatives
+        leg_derivatives = setup.leg_derivatives
+        executable = setup.executable
+        base_recorder: _RecordingOverlay | None = None
+        overlay: Any
+        slip_ticks: float | None
+        scenario_market = overlay_market
+        outcome_leg_derivatives: Mapping[str, Any] | None = None
+        if use_trend:
+            if name == "stress_delay":
+                targets = setup.delayed
+                extra = 0.0
+                slip_ticks = None
+                inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
+                    spec, name, delay_n=delay_n, extra_cost=0.0
+                )
+                overlay = inner
+            elif name == "stress_slippage":
+                targets = executable
+                extra = float(scenarios.stress_extra_slippage)
+                slip_ticks = None
+                inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
+                    spec,
+                    name,
+                    delay_n=delay_n,
+                    extra_cost=float(scenarios.stress_hedge_extra_cost),
+                )
+                overlay = inner
+            elif name.startswith("cost_"):
+                targets = executable
+                extra = 0.0
+                slip_ticks = float(name[len("cost_") :])
+                inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
+                    spec, "base", delay_n=delay_n, extra_cost=0.0
+                )
+                overlay = inner
+            elif name == "unhedged":
+                targets = executable
+                extra = 0.0
+                slip_ticks = None
+                inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
+                    spec, name, delay_n=delay_n, extra_cost=0.0
+                )
+                overlay = inner
+            elif name == "placebo":
+                assert setup.placebo_executable is not None
+                targets = setup.placebo_executable
+                extra = 0.0
+                slip_ticks = None
+                inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
+                    spec, "base", delay_n=delay_n, extra_cost=0.0
+                )
+                overlay = inner
+            else:
+                targets = executable
+                extra = 0.0
+                slip_ticks = None
+                inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
+                    spec, "base", delay_n=delay_n, extra_cost=0.0
+                )
+                outcome_derivatives = derivatives
+                outcome_leg_derivatives = leg_derivatives
+                base_recorder = _RecordingOverlay(inner)
+                overlay = base_recorder
+        elif name == "stress_delay":
+            targets = setup.delayed
+            overlay = BetaNeutralOverlay(spec.hedge, rebalance_offset=0, execution_delay=delay_n)
+            outcome_derivatives = derivatives
+            outcome_leg_derivatives = None
+            extra = 0.0
+            slip_ticks = None
+        elif name == "stress_slippage":
+            targets = executable
+            overlay = BetaNeutralOverlay(spec.hedge, rebalance_offset=0)
+            outcome_derivatives = setup.stressed_derivatives
+            outcome_leg_derivatives = None
+            extra = float(scenarios.stress_extra_slippage)
+            slip_ticks = None
+        elif name.startswith("cost_"):
+            targets = executable
+            overlay = BetaNeutralOverlay(spec.hedge, rebalance_offset=0)
+            outcome_derivatives = derivatives
+            outcome_leg_derivatives = None
+            extra = 0.0
+            slip_ticks = float(name[len("cost_") :])
+        elif name == "unhedged":
+            targets = executable
+            overlay = BetaNeutralOverlay(spec.hedge.model_copy(update={"hedge_ratio": 0.0}), rebalance_offset=0)
+            outcome_derivatives = setup.unhedged_derivatives
+            outcome_leg_derivatives = None
+            extra = 0.0
+            slip_ticks = None
+        elif name == "placebo":
+            assert setup.placebo_executable is not None
+            targets = setup.placebo_executable
+            overlay = BetaNeutralOverlay(spec.hedge, rebalance_offset=0)
+            outcome_derivatives = derivatives
+            outcome_leg_derivatives = None
+            extra = 0.0
+            slip_ticks = None
+        else:
+            targets = executable
+            outcome_derivatives = derivatives
+            outcome_leg_derivatives = None
+            extra = 0.0
+            slip_ticks = None
+            base_recorder = _RecordingOverlay(BetaNeutralOverlay(spec.hedge, rebalance_offset=0))
+            overlay = base_recorder
+        outcome = ctx.ledger_runner(
+            cube=ctx.cube,
+            targets=targets,
+            panel_dir=Path(ctx.panel_dir),
+            dividends=ctx.dividends,
+            engine_config_path=Path(ctx.engine_config_path),
+            rules=ctx.rules,
+            market_cache_root=Path(ctx.market_cache_root),
+            capital_krw=setup.capital,
+            halted_exit_policy=DelistPolicy.ZERO,
+            start=setup.start,
+            end=setup.end,
+            authorization=setup.auth,
+            cash_returns=ctx.cash_returns,
+            overlay=overlay,
+            overlay_market=scenario_market if use_trend else overlay_market,
+            derivatives=outcome_derivatives,
+            leg_derivatives=outcome_leg_derivatives,
+            extra_slippage=extra,
+            auction_slippage_ticks=slip_ticks,
+            sessions_per_year=setup.spy,
+            market_arrays=setup.market_arrays,
+            rebalance_band=float(spec.book.rebalance_band),
+        )
+        return outcome, base_recorder
+
+    def evaluate(self, spec: StrategySpec, *, capital_krw: int | None = None) -> EvaluationRun:
+        """Evaluate one spec at ``capital_krw`` (default ``protocol.primary_capital_krw``) on the account engine
+        over [first session of scorer.first_test_year, data end] and write
+        ``<reports_root>/<spec_hash>_<run_id>.json``.
+
+        The data end is the last cube session on which the cash return and the futures-underlying level are
+        both finite: those series may lag the cube by a few sessions and the window ends where every input
+        exists. A hole earlier than that is an internal gap and raises before any scoring.
+
+        Runs (all through ``ctx.ledger_runner`` with ``cash_returns``, the beta-neutral overlay at offset 0,
+        and combined 5-sleeve stock targets): base; stress_slippage (extra stock slippage + hedge extra cost);
+        stress_delay (stock targets and overlay beta delayed by ``stress_delay_sessions``); one run per
+        ``cost_grid_ticks``; unhedged (hedge_ratio 0); placebo (same policy on seeded uniform scores over the
+        universe). Plus the account-level causal perturbation test, the index and equal-weight universe
+        benchmarks and the weight-simulator stock-only growth — every one of them at ``capital_krw``.
+
+        Raises: WindowError, PITDataError, ValueError (propagated, never swallowed).
+        """
+        ctx = self._ctx
+        protocol = ctx.protocol
+        setup = self._evaluation_setup(spec, capital_krw, placebo=True)
+        run_id = setup.run_id
+        scenarios = protocol.scenarios
+        start, end, auth = setup.start, setup.end, setup.auth
+        capital = setup.capital
         scenario_names = (
             ["base", "stress_slippage", "stress_delay"]
             + [f"cost_{tick}" for tick in scenarios.cost_grid_ticks]
@@ -1033,164 +1274,41 @@ class Pipeline:
         base_recorder: _RecordingOverlay | None = None
         for pos, name in enumerate(scenario_names):
             _LOG.info("[ALGO] evaluate scenario=%s %d/%d", name, pos + 1, n_runs)
-            overlay: Any
-            slip_ticks: float | None
-            scenario_market = overlay_market
-            outcome_leg_derivatives: Mapping[str, Any] | None = None
-            if use_trend:
-                if name == "stress_delay":
-                    targets = delayed
-                    extra = 0.0
-                    slip_ticks = None
-                    inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
-                        spec, name, delay_n=delay_n, extra_cost=0.0
-                    )
-                    overlay = inner
-                elif name == "stress_slippage":
-                    targets = executable
-                    extra = float(scenarios.stress_extra_slippage)
-                    slip_ticks = None
-                    inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
-                        spec,
-                        name,
-                        delay_n=delay_n,
-                        extra_cost=float(scenarios.stress_hedge_extra_cost),
-                    )
-                    overlay = inner
-                elif name.startswith("cost_"):
-                    targets = executable
-                    extra = 0.0
-                    slip_ticks = float(name[len("cost_") :])
-                    inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
-                        spec, "base", delay_n=delay_n, extra_cost=0.0
-                    )
-                    overlay = inner
-                elif name == "unhedged":
-                    targets = executable
-                    extra = 0.0
-                    slip_ticks = None
-                    inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
-                        spec, name, delay_n=delay_n, extra_cost=0.0
-                    )
-                    overlay = inner
-                elif name == "placebo":
-                    targets = placebo_executable
-                    extra = 0.0
-                    slip_ticks = None
-                    inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
-                        spec, "base", delay_n=delay_n, extra_cost=0.0
-                    )
-                    overlay = inner
-                else:
-                    targets = executable
-                    extra = 0.0
-                    slip_ticks = None
-                    inner, scenario_market, outcome_derivatives, outcome_leg_derivatives = self._trend_scenario_overlay(
-                        spec, "base", delay_n=delay_n, extra_cost=0.0
-                    )
-                    outcome_derivatives = derivatives
-                    outcome_leg_derivatives = leg_derivatives
-                    base_recorder = _RecordingOverlay(inner)
-                    overlay = base_recorder
-            elif name == "stress_delay":
-                targets = delayed
-                overlay = BetaNeutralOverlay(spec.hedge, rebalance_offset=0, execution_delay=delay_n)
-                outcome_derivatives = derivatives
-                outcome_leg_derivatives = None
-                extra = 0.0
-                slip_ticks = None
-            elif name == "stress_slippage":
-                targets = executable
-                overlay = BetaNeutralOverlay(spec.hedge, rebalance_offset=0)
-                outcome_derivatives = stressed_derivatives
-                outcome_leg_derivatives = None
-                extra = float(scenarios.stress_extra_slippage)
-                slip_ticks = None
-            elif name.startswith("cost_"):
-                targets = executable
-                overlay = BetaNeutralOverlay(spec.hedge, rebalance_offset=0)
-                outcome_derivatives = derivatives
-                outcome_leg_derivatives = None
-                extra = 0.0
-                slip_ticks = float(name[len("cost_") :])
-            elif name == "unhedged":
-                targets = executable
-                overlay = BetaNeutralOverlay(spec.hedge.model_copy(update={"hedge_ratio": 0.0}), rebalance_offset=0)
-                outcome_derivatives = unhedged_derivatives
-                outcome_leg_derivatives = None
-                extra = 0.0
-                slip_ticks = None
-            elif name == "placebo":
-                targets = placebo_executable
-                overlay = BetaNeutralOverlay(spec.hedge, rebalance_offset=0)
-                outcome_derivatives = derivatives
-                outcome_leg_derivatives = None
-                extra = 0.0
-                slip_ticks = None
-            else:
-                targets = executable
-                outcome_derivatives = derivatives
-                outcome_leg_derivatives = None
-                extra = 0.0
-                slip_ticks = None
-                base_recorder = _RecordingOverlay(BetaNeutralOverlay(spec.hedge, rebalance_offset=0))
-                overlay = base_recorder
-            outcomes[name] = ctx.ledger_runner(
-                cube=ctx.cube,
-                targets=targets,
-                panel_dir=Path(ctx.panel_dir),
-                dividends=ctx.dividends,
-                engine_config_path=Path(ctx.engine_config_path),
-                rules=ctx.rules,
-                market_cache_root=Path(ctx.market_cache_root),
-                capital_krw=capital,
-                halted_exit_policy=DelistPolicy.ZERO,
-                start=start,
-                end=end,
-                authorization=auth,
-                cash_returns=ctx.cash_returns,
-                overlay=overlay,
-                overlay_market=scenario_market if use_trend else overlay_market,
-                derivatives=outcome_derivatives,
-                leg_derivatives=outcome_leg_derivatives,
-                extra_slippage=extra,
-                auction_slippage_ticks=slip_ticks,
-                sessions_per_year=spy,
-                market_arrays=market_arrays,
-                rebalance_band=float(spec.book.rebalance_band),
-            )
+            outcomes[name], recorder = self._scenario_outcome(setup, spec, name)
+            if recorder is not None:
+                base_recorder = recorder
         _log_memory_phase("scenarios")
 
-        index_log_returns = self._index_log_returns(window_sessions)
-        universe_ew = self._universe_ew_log_returns(lo, hi, uni_full, close_full)
+        index_log_returns = self._index_log_returns(setup.window_sessions)
+        universe_ew = self._universe_ew_log_returns(setup.lo, setup.hi, setup.uni_full, setup.close_full)
         float_result = simulate(
             ctx.cube,
-            executable,
+            setup.executable,
             start=start,
             end=end,
             config=self._sim_config(capital),
             authorization=auth,
             rebalance_band=float(spec.book.rebalance_band),
         )
-        fast_sim_growth = float(annualized_log_growth(np.asarray(float_result.log_returns), sessions_per_year=spy))
+        fast_sim_growth = float(annualized_log_growth(np.asarray(float_result.log_returns), sessions_per_year=setup.spy))
         mismatches = self._perturbation_mismatches(
             spec,
-            base_scores=base_scores,
-            universe=uni,
-            executable=executable,
+            base_scores=setup.base_scores,
+            universe=setup.uni,
+            executable=setup.executable,
             clean_decisions=tuple(base_recorder.decisions) if base_recorder is not None else (),
             clean_nav=_nav_series(outcomes["base"]),
-            market_arrays=market_arrays,
-            sessions=sessions,
-            lo=lo,
-            hi=hi,
+            market_arrays=setup.market_arrays,
+            sessions=setup.sessions,
+            lo=setup.lo,
+            hi=setup.hi,
             capital=capital,
-            derivatives=derivatives,
-            leg_derivatives=leg_derivatives,
+            derivatives=setup.derivatives,
+            leg_derivatives=setup.leg_derivatives,
             auth=auth,
         )
         evidence = EvaluationEvidence(
-            sessions=window_sessions,
+            sessions=setup.window_sessions,
             base=outcomes["base"],
             stress_slippage=outcomes["stress_slippage"],
             stress_delay=outcomes["stress_delay"],
@@ -1203,7 +1321,7 @@ class Pipeline:
             perturbation_mismatches=int(mismatches),
         )
         report = build_report_card(
-            evidence, policy, spec_hash=spec.spec_hash, run_id=run_id, protocol_id=protocol.protocol_id
+            evidence, setup.policy, spec_hash=spec.spec_hash, run_id=run_id, protocol_id=protocol.protocol_id
         )
         for name in scenario_names:
             outcome = outcomes[name]
@@ -1214,10 +1332,10 @@ class Pipeline:
                 run_id=run_id,
                 scenario=name,
                 capital_krw=capital,
-                sim_config_json=json.dumps({"scenario": name, "engine_config_hash": engine_hash}, sort_keys=True),
+                sim_config_json=json.dumps({"scenario": name, "engine_config_hash": setup.engine_hash}, sort_keys=True),
                 cube_id=ctx.cube.cube_id,
                 protocol_hash=protocol.content_hash,
-                engine_config_hash=engine_hash,
+                engine_config_hash=setup.engine_hash,
                 report_digest=report.digest,
                 returns=RunReturns(
                     sessions=tuple(outcome.sessions),
@@ -1239,6 +1357,74 @@ class Pipeline:
             bool(report.passed),
         )
         return EvaluationRun(report=report, evidence=evidence, spec_json=spec.canonical_json())
+
+    def screen(self, spec: StrategySpec, *, capital_krw: int | None = None) -> ScreenRun:
+        """Base, stress_slippage and stress_delay through the evaluate core, plus one append-only screens.jsonl row.
+
+        Never writes the run registry or the report file. Raises what evaluate raises for the shared steps
+        (WindowError, PITDataError, ValueError).
+        """
+        setup = self._evaluation_setup(spec, capital_krw, placebo=False)
+        outcomes: dict[str, LedgerOutcome] = {}
+        n_runs = len(_SCREEN_SCENARIOS)
+        for pos, name in enumerate(_SCREEN_SCENARIOS):
+            _LOG.info("[ALGO] evaluate scenario=%s %d/%d", name, pos + 1, n_runs)
+            outcomes[name], _ = self._scenario_outcome(setup, spec, name)
+        screen_id = hashlib.sha256(("screen|" + setup.run_id).encode("utf-8")).hexdigest()[:20]
+        card = build_screen_card(
+            sessions=setup.window_sessions,
+            base=outcomes["base"],
+            stress_slippage=outcomes["stress_slippage"],
+            stress_delay=outcomes["stress_delay"],
+            policy=setup.policy,
+            spec_hash=spec.spec_hash,
+            screen_id=screen_id,
+            run_id=setup.run_id,
+        )
+        self._append_screen_trial(spec=spec, card=card, capital_krw=setup.capital)
+        _LOG.info(
+            "[ALGO] screen done spec=%s screen=%s J=%.4f g=%.4f mdd=%.4f",
+            spec.spec_hash[:12],
+            screen_id,
+            float(card.objective_j),
+            float(card.metrics["g"]),
+            float(card.metrics["mdd"]),
+        )
+        return ScreenRun(
+            card=card,
+            sessions=setup.window_sessions,
+            base=outcomes["base"],
+            stress_slippage=outcomes["stress_slippage"],
+            stress_delay=outcomes["stress_delay"],
+        )
+
+    def _append_screen_trial(self, *, spec: StrategySpec, card: ScreenCard, capital_krw: int) -> Path:
+        """Append one JSON row to ``<state>/research/screens.jsonl``; earlier rows are never rewritten."""
+        path = Path(self._ctx.reports_root).parent / "screens.jsonl"
+        row = {
+            "screen_id": card.screen_id,
+            "run_id": card.run_id,
+            "spec_hash": card.spec_hash,
+            "capital_krw": int(capital_krw),
+            "start": card.start.isoformat(),
+            "end": card.end.isoformat(),
+            "objective_j": _finite_or_none(card.objective_j),
+            "objective_stream": card.objective_stream,
+            "g": _finite_or_none(card.metrics["g"]),
+            "mdd": _finite_or_none(card.metrics["mdd"]),
+            "created_at": self._ctx.now().isoformat(),
+        }
+        line = json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                handle.write(line)
+                handle.flush()
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        return path
 
     def _index_log_returns(self, window_sessions: tuple[date, ...]) -> NDArray[np.float64]:
         """Daily log returns of the futures underlying over the window.

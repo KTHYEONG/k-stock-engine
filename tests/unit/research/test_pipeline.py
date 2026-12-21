@@ -2222,3 +2222,160 @@ def test_targets_through_last_row_matches_research_loop() -> None:
     assert state == bootstrap_state(spec, cube, sleeves, incumb, lo=lo, last_row=hi)
     with pytest.raises(ValueError, match="capital_krw"):
         pipe.targets_through_last_row(spec, capital_krw=0)
+
+
+def _report_stream_equal(left: Any, right: Any) -> None:
+    for name in ("base", "stress_slippage", "stress_delay"):
+        assert np.array_equal(
+            np.asarray(getattr(left, name).log_returns), np.asarray(getattr(right, name).log_returns), equal_nan=True
+        )
+
+
+def _metrics_equal(card_metrics: Any, report_metrics: Any) -> None:
+    for key, value in card_metrics.items():
+        assert np.isclose(value, report_metrics[key], rtol=0.0, atol=0.0, equal_nan=True), key
+
+
+def test_screen_streams_match_evaluate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    _clean_scores(monkeypatch)
+    spec = _spec()
+    screen_pipe = _context(tmp_path / "screen", sessions, trending_index=False)
+    full_pipe = _context(tmp_path / "full", sessions, trending_index=False)
+    screen = screen_pipe.screen(spec)
+    full = full_pipe.evaluate(spec)
+    _report_stream_equal(screen, full.evidence)
+    assert screen.card.objective_j == full.report.objective_j
+    assert screen.card.objective_stream == full.report.objective_stream
+    assert screen.card.guards == full.report.guards
+    assert dict(screen.card.yearly_growth) == dict(full.report.yearly_growth)
+    _metrics_equal(screen.card.metrics, full.report.metrics)
+
+
+def test_screen_streams_match_evaluate_trend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    _clean_scores(monkeypatch)
+    spec = _trend_spec()
+    screen_pipe = _context(tmp_path / "screen", sessions, trending_index=True)
+    _with_trend_inputs(screen_pipe, sessions)
+    full_pipe = _context(tmp_path / "full", sessions, trending_index=True)
+    _with_trend_inputs(full_pipe, sessions)
+    screen = screen_pipe.screen(spec)
+    full = full_pipe.evaluate(spec)
+    _report_stream_equal(screen, full.evidence)
+    assert screen.card.objective_j == full.report.objective_j
+    assert screen.card.guards == full.report.guards
+    assert dict(screen.card.yearly_growth) == dict(full.report.yearly_growth)
+    _metrics_equal(screen.card.metrics, full.report.metrics)
+
+
+def test_screen_runs_three_ledger_scenarios_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    pipe = _context(tmp_path, sessions)
+    _clean_scores(monkeypatch)
+    calls: list[dict[str, Any]] = []
+    runner = pipe._ctx.ledger_runner
+
+    def _spy(**kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        return runner(**kwargs)
+
+    def _forbidden(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("screen must not run the perturbation check")
+
+    import src.research.pipeline as pipe_mod
+
+    object.__setattr__(pipe._ctx, "ledger_runner", _spy)
+    monkeypatch.setattr(pipe_mod.Pipeline, "_perturbation_mismatches", _forbidden)
+    pipe.screen(_spec())
+    assert len(calls) == 3
+
+
+def test_screen_leaves_registry_and_reports_untouched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    pipe = _context(tmp_path, sessions)
+    _clean_scores(monkeypatch)
+    spec = _spec()
+    run = pipe.screen(spec)
+    assert not (tmp_path / "reports").exists() or not any((tmp_path / "reports").iterdir())
+    assert pipe._ctx.registry.runs(run_id=run.card.run_id) == ()
+
+
+def test_screen_then_evaluate_still_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    _clean_scores(monkeypatch)
+    spec = _spec()
+    pipe = _context(tmp_path / "shared", sessions)
+    pipe.screen(spec)
+    shared = pipe.evaluate(spec)
+    fresh = _context(tmp_path / "fresh", sessions).evaluate(spec)
+    assert shared.report.digest == fresh.report.digest
+    ticks = list(pipe._ctx.protocol.scenarios.cost_grid_ticks)
+    assert len(pipe._ctx.registry.runs(run_id=shared.report.run_id)) == 3 + len(ticks) + 2
+
+
+def test_screen_id_distinct_from_run_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    _clean_scores(monkeypatch)
+    spec = _spec()
+    screen = _context(tmp_path / "screen", sessions).screen(spec)
+    full = _context(tmp_path / "full", sessions).evaluate(spec)
+    assert screen.card.screen_id != screen.card.run_id
+    assert screen.card.run_id == full.report.run_id
+
+
+def test_screen_appends_trial_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    pipe = _context(tmp_path, sessions)
+    _clean_scores(monkeypatch)
+    spec = _spec()
+    pipe.screen(spec)
+    path = tmp_path / "screens.jsonl"
+    first_line = path.read_text(encoding="utf-8").splitlines()[0]
+    pipe.screen(spec)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert lines[0] == first_line
+    row = json.loads(lines[0])
+    assert set(row) == {
+        "screen_id", "run_id", "spec_hash", "capital_krw", "start", "end",
+        "objective_j", "objective_stream", "g", "mdd", "created_at",
+    }
+
+
+def _ledger_call_signature(call: dict[str, Any]) -> tuple[Any, ...]:
+    targets = call["targets"]
+    return (
+        float(call["extra_slippage"]),
+        call["auction_slippage_ticks"],
+        call["derivatives"],
+        type(call["overlay"]).__name__,
+        tuple(sorted(targets)),
+        tuple(np.asarray(targets[row]).tobytes() for row in sorted(targets)),
+    )
+
+
+def test_screen_ledger_calls_match_evaluate_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    _clean_scores(monkeypatch)
+    spec = _spec()
+
+    def _spied(root: Path) -> tuple[Any, list[dict[str, Any]]]:
+        pipe = _context(root, sessions)
+        calls: list[dict[str, Any]] = []
+        runner = pipe._ctx.ledger_runner
+
+        def _spy(**kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            return runner(**kwargs)
+
+        object.__setattr__(pipe._ctx, "ledger_runner", _spy)
+        return pipe, calls
+
+    screen_pipe, screen_calls = _spied(tmp_path / "screen")
+    screen_pipe.screen(spec)
+    full_pipe, full_calls = _spied(tmp_path / "full")
+    full_pipe.evaluate(spec)
+    screen_sigs = [_ledger_call_signature(call) for call in screen_calls]
+    assert screen_sigs == [_ledger_call_signature(call) for call in full_calls[:3]]
+    assert len(set(screen_sigs)) == 3

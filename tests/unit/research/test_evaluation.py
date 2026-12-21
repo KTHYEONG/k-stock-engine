@@ -345,3 +345,69 @@ def test_edge_branches_cover_helpers():
     rep5 = build_report_card(ev5, _policy(block_sessions=4, draws=10, horizon_sessions=8), spec_hash="s", run_id="r", protocol_id="abc")
     assert rep5.passed is False
     assert math.isnan(rep5.metrics["g"])
+
+
+def test_build_screen_card_has_no_verdict():
+    from src.research.evaluation import build_screen_card
+
+    ev = _evidence()
+    card = build_screen_card(
+        sessions=ev.sessions,
+        base=ev.base,
+        stress_slippage=ev.stress_slippage,
+        stress_delay=ev.stress_delay,
+        policy=_policy(),
+        spec_hash="s",
+        screen_id="x",
+        run_id="r",
+    )
+    assert not hasattr(card, "passed")
+    assert not hasattr(card, "digest")
+    assert not hasattr(card, "canonical_json")
+
+
+def test_build_screen_card_rejects_empty_sessions():
+    from src.research.evaluation import build_screen_card
+
+    ev = _evidence()
+    with pytest.raises(ValueError, match="non-empty"):
+        build_screen_card(
+            sessions=(),
+            base=ev.base,
+            stress_slippage=ev.stress_slippage,
+            stress_delay=ev.stress_delay,
+            policy=_policy(),
+            spec_hash="s",
+            screen_id="x",
+            run_id="r",
+        )
+
+
+def test_build_report_card_digest_unchanged():
+    report = build_report_card(_evidence(), _policy(), spec_hash="s", run_id="r", protocol_id="abc")
+    assert report.digest == "68cdeef1903744120925f4790b7f742053380ad17aeb5bfceba58e8e4f7aea05"
+
+
+def test_build_screen_card_rejects_misaligned_or_nonfinite_streams():
+    import math as _math
+
+    from src.research.evaluation import build_screen_card
+
+    ev = _evidence(n=60)
+    sessions = list(ev.sessions)
+    short = _outcome(np.asarray(ev.base.log_returns)[:-1], sessions=sessions[:-1])
+    nan_logs = np.asarray(ev.stress_delay.log_returns, dtype=np.float64).copy()
+    nan_logs[3] = _math.nan
+    nan_delay = _outcome(nan_logs, sessions=sessions)
+    for base, delay in ((short, ev.stress_delay), (ev.base, nan_delay)):
+        with pytest.raises(ValueError, match="screen stream"):
+            build_screen_card(
+                sessions=sessions,
+                base=base,
+                stress_slippage=ev.stress_slippage,
+                stress_delay=delay,
+                policy=_policy(),
+                spec_hash="s",
+                screen_id="x",
+                run_id="r",
+            )
