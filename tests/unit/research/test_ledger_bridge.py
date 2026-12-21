@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -382,9 +383,7 @@ def test_market_arrays_bypass_the_panel_load(tmp_path: Path) -> None:
         dataset_id=arrays.dataset_id,
         sessions=arrays.sessions,
         instrument_ids=arrays.instrument_ids,
-        int_fields={
-            name: block * 2 if name == "close" else block for name, block in arrays.int_fields.items()
-        },
+        int_fields={name: block * 2 if name == "close" else block for name, block in arrays.int_fields.items()},
         float_fields=arrays.float_fields,
         bool_fields=arrays.bool_fields,
         market=arrays.market,
@@ -659,9 +658,45 @@ def test_ledger_order_records_skip_unknown_sessions() -> None:
     arrays = SimpleNamespace(sessions=tuple(sessions), instrument_ids=tuple(instruments))
     good_order = Order(0, Side.BUY, 10, 0)
     bad_order = Order(0, Side.SELL, 5, 99)
-    fills = SimpleNamespace(fills=(SimpleNamespace(order=good_order, quantity=10, price=100),
-                                    SimpleNamespace(order=bad_order, quantity=5, price=100)))
+    fills = SimpleNamespace(
+        fills=(
+            SimpleNamespace(order=good_order, quantity=10, price=100),
+            SimpleNamespace(order=bad_order, quantity=5, price=100),
+        )
+    )
     assert len(_ledger_fills(arrays, fills)) == 1
-    rejects = SimpleNamespace(rejects=(SimpleNamespace(order=good_order, reason="capacity"),
-                                        SimpleNamespace(order=bad_order, reason="capacity")))
+    rejects = SimpleNamespace(
+        rejects=(
+            SimpleNamespace(order=good_order, reason="capacity"),
+            SimpleNamespace(order=bad_order, reason="capacity"),
+        )
+    )
     assert len(_ledger_rejects(arrays, rejects)) == 1
+
+
+def test_engine_costs_matches_engine_parts(tmp_path: Path) -> None:
+    from src.research.ledger_bridge import _engine_parts, engine_costs
+
+    engine = tmp_path / "engine.toml"
+    engine.write_text(
+        'scenario = "open_auction"\n'
+        "max_participation = 0.01\n"
+        "carry_unfilled = false\n"
+        'commission_rate = "0.00015"\n'
+        'dividend_withholding_rate = "0.154"\n'
+        "impact_k = 0.1\n"
+        "cash_buffer = 0.005\n",
+        encoding="utf-8",
+    )
+    costs = engine_costs(engine)
+    assert costs == _engine_parts(engine)[1]
+    assert costs.dividend_withholding_rate == Decimal("0.154")
+    assert str(costs.dividend_withholding_rate) == "0.154"
+
+
+def test_repo_engine_withholding_string_is_stable() -> None:
+    from src.config.runtime import load_runtime_config
+    from src.research.ledger_bridge import engine_costs
+
+    rate = engine_costs(load_runtime_config(create_directories=False).engine).dividend_withholding_rate
+    assert str(rate) == "0.154"

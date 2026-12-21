@@ -32,6 +32,7 @@ __all__ = [
     "LedgerOutcome",
     "LedgerReject",
     "cash_returns_from_frame",
+    "engine_costs",
     "overlay_market_from_inputs",
     "overlay_market_with_legs",
     "run_ledger",
@@ -101,17 +102,12 @@ def overlay_market_from_inputs(inputs: HedgeInputs) -> OverlayMarket:
     )
 
 
-def overlay_market_with_legs(
-    primary: HedgeInputs, legs: Mapping[str, HedgeInputs]
-) -> OverlayMarket:
+def overlay_market_with_legs(primary: HedgeInputs, legs: Mapping[str, HedgeInputs]) -> OverlayMarket:
     """Engine overlay closes from primary hedge inputs and secondary leg inputs by name."""
     return OverlayMarket(
         index_level=np.ascontiguousarray(np.asarray(primary.index_level, dtype=np.float64)),
         inverse_close=np.ascontiguousarray(np.asarray(primary.inverse_close, dtype=np.float64)),
-        legs={
-            name: np.ascontiguousarray(np.asarray(inp.index_level, dtype=np.float64))
-            for name, inp in legs.items()
-        },
+        legs={name: np.ascontiguousarray(np.asarray(inp.index_level, dtype=np.float64)) for name, inp in legs.items()},
     )
 
 
@@ -226,6 +222,11 @@ def _engine_parts(path: Path) -> tuple[ExecutionConfig, CostConfig, float]:
         cash_yield_tax_rate=yield_tax,
     )
     return (execution, costs, float(buffer_raw))
+
+
+def engine_costs(path: Path) -> CostConfig:
+    """Return the cost model the account engine uses for the engine TOML at ``path``."""
+    return _engine_parts(Path(path))[1]
 
 
 def run_ledger(

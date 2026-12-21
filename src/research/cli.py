@@ -11,10 +11,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
-from datetime import datetime
-from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from src.core.pit import PITDataError
@@ -113,85 +110,9 @@ def _emit(payload: Mapping[str, object]) -> None:
 
 
 def _pipeline_for(args: argparse.Namespace) -> Any:  # pragma: no cover - needs real datasets
-    from src.config.runtime import load_runtime_config
-    from src.core.market_rules import load_krx_market_rules
-    from src.core.time import KRX_TZ
-    from src.data.dataset_registry import DatasetRegistry
-    from src.data.research_protocol import WindowGuard, load_research_protocol
-    from src.data.runtime import resolve_data_runtime
-    from src.research.cube import CubeInputs, load_research_cube
-    from src.research.ledger_bridge import run_ledger
-    from src.research.pipeline import Pipeline, PipelineContext
-    from src.research.registry import RunRegistry
+    from src.research.context import build_pipeline_context
 
-    runtime_config = load_runtime_config()
-    runtime = resolve_data_runtime(scope_config=args.scope_config, data_root=args.data_root)
-    protocol = load_research_protocol(runtime_config.research_protocol, runtime.scope)
-    registry = DatasetRegistry(runtime.workspace.state_root)
-    state_root = runtime.workspace.state_root
-    market_id = registry.require("market_panel")
-    dividend_id = registry.require("dividend_events")
-    facts_id = registry.require("financial_facts")
-    flow_id = registry.require("investor_flow")
-    releases_id = registry.require("earnings_releases")
-    inputs = CubeInputs(
-        market_panel=runtime.workspace.gold_root / market_id,
-        dividend_events=runtime.workspace.silver_root / dividend_id,
-        financial_facts=runtime.workspace.silver_root / facts_id,
-        investor_flow=runtime.workspace.silver_root / flow_id,
-        earnings_releases=runtime.workspace.silver_root / releases_id,
-        market_rules=load_krx_market_rules(runtime_config.market_rules),
-        dividend_withholding_rate=Decimal("0.154"),
-    )
-    cube = load_research_cube(inputs, cache_root=state_root / "research" / "cube")
-    run_registry = RunRegistry(state_root / "research" / "runs")
-    guard = WindowGuard(protocol=protocol, last_session=cube.sessions[-1])
-    from src.data.datasets import read_dataset
-
-    dividends = read_dataset(runtime.workspace.silver_root / dividend_id).collect()
-    hedge_id = registry.require("hedge_series")
-    hedge_frame = read_dataset(runtime.workspace.silver_root / hedge_id).collect()
-    from src.research.hedge import hedge_inputs_from_frame
-    from src.research.ledger_bridge import cash_returns_from_frame
-
-    hedge_inputs = hedge_inputs_from_frame(hedge_frame, sessions=list(cube.sessions))
-    cash_id = registry.require("cash_series")
-    cash_frame = read_dataset(runtime.workspace.silver_root / cash_id).collect()
-    cash_returns = cash_returns_from_frame(cash_frame, sessions=list(cube.sessions))
-    trend_id = registry.current("trend_series")
-    if trend_id is not None:
-        trend_frame = read_dataset(runtime.workspace.silver_root / trend_id).collect()
-        trend_inputs = hedge_inputs_from_frame(trend_frame, sessions=list(cube.sessions))
-    else:
-        trend_inputs = None
-    dataset_ids = {
-        "market_panel": market_id,
-        "dividend_events": dividend_id,
-        "hedge_series": hedge_id,
-        "cash_series": cash_id,
-    }
-    if trend_id is not None:
-        dataset_ids["trend_series"] = trend_id
-    context = PipelineContext(
-        protocol=protocol,
-        cube=cube,
-        registry=run_registry,
-        guard=guard,
-        panel_dir=runtime.workspace.gold_root / market_id,
-        dividends=dividends,
-        hedge_inputs=hedge_inputs,
-        rules=load_krx_market_rules(runtime_config.market_rules),
-        engine_config_path=runtime_config.engine,
-        market_cache_root=state_root / "research" / "market_cache",
-        reports_root=state_root / "research" / "reports",
-        scores_root=state_root / "research" / "scores",
-        ledger_runner=run_ledger,
-        now=lambda: datetime.now(KRX_TZ),
-        dataset_ids=dataset_ids,
-        cash_returns=cash_returns,
-        trend_inputs=trend_inputs,
-    )
-    return Pipeline(context)
+    return build_pipeline_context(scope_config=args.scope_config, data_root=args.data_root).pipeline
 
 
 def _load_spec(path: Path) -> Any:
@@ -204,26 +125,18 @@ def _load_spec(path: Path) -> Any:
 
 def _run_build_cube(args: argparse.Namespace) -> Mapping[str, object]:  # pragma: no cover - needs real datasets
     from src.config.runtime import load_runtime_config
-    from src.core.market_rules import load_krx_market_rules
     from src.data.dataset_registry import DatasetRegistry
     from src.data.research_protocol import load_research_protocol
     from src.data.runtime import resolve_data_runtime
-    from src.research.cube import CubeInputs, load_research_cube
+    from src.research.context import cube_inputs
+    from src.research.cube import load_research_cube
 
     runtime_config = load_runtime_config()
     runtime = resolve_data_runtime(scope_config=args.scope_config, data_root=args.data_root)
     load_research_protocol(runtime_config.research_protocol, runtime.scope)
     registry = DatasetRegistry(runtime.workspace.state_root)
     state_root = runtime.workspace.state_root
-    inputs = CubeInputs(
-        market_panel=runtime.workspace.gold_root / registry.require("market_panel"),
-        dividend_events=runtime.workspace.silver_root / registry.require("dividend_events"),
-        financial_facts=runtime.workspace.silver_root / registry.require("financial_facts"),
-        investor_flow=runtime.workspace.silver_root / registry.require("investor_flow"),
-        earnings_releases=runtime.workspace.silver_root / registry.require("earnings_releases"),
-        market_rules=load_krx_market_rules(runtime_config.market_rules),
-        dividend_withholding_rate=Decimal("0.154"),
-    )
+    inputs = cube_inputs(runtime, runtime_config, registry)
     cube = load_research_cube(inputs, cache_root=state_root / "research" / "cube")
     shape = (len(cube.sessions), len(cube.instrument_ids))
     present = cube.arrays.get("present")
@@ -267,7 +180,11 @@ def _run_evaluate(args: argparse.Namespace) -> Mapping[str, object]:
 def _run_operate_bootstrap(args: argparse.Namespace) -> Mapping[str, object]:
     pipeline = _pipeline_for(args)
     spec = _load_spec(args.spec)
-    capital = int(args.capital) if getattr(args, "capital", None) is not None else int(pipeline._ctx.protocol.primary_capital_krw)
+    capital = (
+        int(args.capital)
+        if getattr(args, "capital", None) is not None
+        else int(pipeline._ctx.protocol.primary_capital_krw)
+    )
     from src.research.operate import save_state
 
     _, state = pipeline.targets_through_last_row(spec, capital_krw=capital)
@@ -275,96 +192,10 @@ def _run_operate_bootstrap(args: argparse.Namespace) -> Mapping[str, object]:
     return {"last_session": state.last_session.isoformat(), "out": str(args.out), "spec_hash": spec.spec_hash}
 
 
-def _decide_context(args: argparse.Namespace, tail_sessions: int) -> Any:  # pragma: no cover - needs real datasets
-    from src.config.runtime import load_runtime_config
-    from src.core.market_rules import load_krx_market_rules
-    from src.core.time import KRX_TZ
-    from src.data.dataset_registry import DatasetRegistry
-    from src.data.research_protocol import WindowGuard, load_research_protocol
-    from src.data.runtime import resolve_data_runtime
-    from src.research.cube import CubeInputs, build_research_cube
-    from src.research.ledger_bridge import run_ledger
-    from src.research.pipeline import Pipeline, PipelineContext
-    from src.research.registry import RunRegistry
+def _decide_context(args: argparse.Namespace, tail_sessions: int) -> Any:
+    from src.research.context import build_pipeline_context
 
-    if tail_sessions < 700:
-        raise ValueError(f"--tail-sessions must be >= 700, got {tail_sessions}")
-    runtime_config = load_runtime_config()
-    runtime = resolve_data_runtime(scope_config=args.scope_config, data_root=args.data_root)
-    protocol = load_research_protocol(runtime_config.research_protocol, runtime.scope)
-    registry = DatasetRegistry(runtime.workspace.state_root)
-    state_root = runtime.workspace.state_root
-    market_id = registry.require("market_panel")
-    dividend_id = registry.require("dividend_events")
-    facts_id = registry.require("financial_facts")
-    flow_id = registry.require("investor_flow")
-    releases_id = registry.require("earnings_releases")
-    hedge_id = registry.require("hedge_series")
-    cash_id = registry.require("cash_series")
-    trend_id = registry.current("trend_series")
-    inputs = CubeInputs(
-        market_panel=runtime.workspace.gold_root / market_id,
-        dividend_events=runtime.workspace.silver_root / dividend_id,
-        financial_facts=runtime.workspace.silver_root / facts_id,
-        investor_flow=runtime.workspace.silver_root / flow_id,
-        earnings_releases=runtime.workspace.silver_root / releases_id,
-        market_rules=load_krx_market_rules(runtime_config.market_rules),
-        dividend_withholding_rate=Decimal("0.154"),
-    )
-    from src.research.cube import panel_axes
-
-    market_cache = state_root / "research" / "market_cache"
-    panel_sessions = list(panel_axes(inputs.market_panel)[0])
-    first_session = panel_sessions[max(0, len(panel_sessions) - int(tail_sessions))]
-    cube = build_research_cube(inputs, first_session=first_session, market_cache_root=market_cache)
-    run_registry = RunRegistry(state_root / "research" / "runs")
-    guard = WindowGuard(protocol=protocol, last_session=cube.sessions[-1])
-    from src.data.datasets import read_dataset
-
-    dividends = read_dataset(runtime.workspace.silver_root / dividend_id).collect()
-    hedge_frame = read_dataset(runtime.workspace.silver_root / hedge_id).collect()
-    from src.research.hedge import hedge_inputs_from_frame
-    from src.research.ledger_bridge import cash_returns_from_frame
-
-    hedge_inputs = hedge_inputs_from_frame(hedge_frame, sessions=list(cube.sessions))
-    cash_frame = read_dataset(runtime.workspace.silver_root / cash_id).collect()
-    cash_returns = cash_returns_from_frame(cash_frame, sessions=list(cube.sessions))
-    if trend_id is not None:
-        trend_frame = read_dataset(runtime.workspace.silver_root / trend_id).collect()
-        trend_inputs = hedge_inputs_from_frame(trend_frame, sessions=list(cube.sessions))
-    else:
-        trend_inputs = None
-    dataset_ids = {
-        "market_panel": market_id,
-        "dividend_events": dividend_id,
-        "financial_facts": facts_id,
-        "investor_flow": flow_id,
-        "earnings_releases": releases_id,
-        "hedge_series": hedge_id,
-        "cash_series": cash_id,
-    }
-    if trend_id is not None:
-        dataset_ids["trend_series"] = trend_id
-    context = PipelineContext(
-        protocol=protocol,
-        cube=cube,
-        registry=run_registry,
-        guard=guard,
-        panel_dir=runtime.workspace.gold_root / market_id,
-        dividends=dividends,
-        hedge_inputs=hedge_inputs,
-        rules=load_krx_market_rules(runtime_config.market_rules),
-        engine_config_path=runtime_config.engine,
-        market_cache_root=market_cache,
-        reports_root=state_root / "research" / "reports",
-        scores_root=state_root / "research" / "scores",
-        ledger_runner=run_ledger,
-        now=lambda: datetime.now(KRX_TZ),
-        dataset_ids=dataset_ids,
-        cash_returns=cash_returns,
-        trend_inputs=trend_inputs,
-    )
-    return SimpleNamespace(pipeline=Pipeline(context), context=context, cube=cube, inputs=inputs, runtime=runtime)
+    return build_pipeline_context(scope_config=args.scope_config, data_root=args.data_root, tail_sessions=tail_sessions)
 
 
 def _scorer_for(models_dir: Path, year: int, expected_hash: str) -> Any:
@@ -441,13 +272,16 @@ def _run_decide(args: argparse.Namespace, *, resolved: Any | None = None) -> Map
     except ValueError:
         from src.core.pit import PITDataError
 
-        raise PITDataError(
-            f"state last session {state.last_session.isoformat()} is not in the cube"
-        ) from None
+        raise PITDataError(f"state last session {state.last_session.isoformat()} is not in the cube") from None
     new_positions = list(range(first_new, len(sessions)))
     existing = {record.data_session: record for record in read_chain(Path(args.decisions_dir))}
     if not new_positions:
-        return {"elapsed_s": time.monotonic() - started, "last_session": state.last_session.isoformat(), "peak_rss_mb": _peak_rss_mb(), "sealed": []}
+        return {
+            "elapsed_s": time.monotonic() - started,
+            "last_session": state.last_session.isoformat(),
+            "peak_rss_mb": _peak_rss_mb(),
+            "sealed": [],
+        }
     cash = np.asarray(ctx.cash_returns, dtype=np.float64)
     hedge_levels = np.asarray(ctx.hedge_inputs.index_level, dtype=np.float64)
     hedge_inverse = np.asarray(ctx.hedge_inputs.inverse_close, dtype=np.float64)
@@ -464,8 +298,7 @@ def _run_decide(args: argparse.Namespace, *, resolved: Any | None = None) -> Map
 
             raise PITDataError(f"hedge series is missing at {sessions[pos].isoformat()}")
         if spec.trend_overlay is not None and (
-            trend_levels is None
-            or not (math.isfinite(float(trend_levels[pos])) and float(trend_levels[pos]) > 0.0)
+            trend_levels is None or not (math.isfinite(float(trend_levels[pos])) and float(trend_levels[pos]) > 0.0)
         ):
             from src.core.pit import PITDataError
 
@@ -519,7 +352,13 @@ def _run_decide(args: argparse.Namespace, *, resolved: Any | None = None) -> Map
             group_cube = _prefix_cube(cube, group[-1])
             group_panel = build_panel(group_cube, last_row=group[-1])
         final, decisions, snapshots = _advance_with_states(
-            current, spec, group_cube, group_panel, scorer, capital_krw=capital, cash_buffer=buffer,
+            current,
+            spec,
+            group_cube,
+            group_panel,
+            scorer,
+            capital_krw=capital,
+            cash_buffer=buffer,
             series={
                 "cash_returns": cash[: len(group_cube.sessions)],
                 "hedge_levels": hedge_levels[: len(group_cube.sessions)],
@@ -677,8 +516,7 @@ def _run_parity(args: argparse.Namespace) -> tuple[Mapping[str, object], int]:
         only_sealed = sorted(set(sealed) - set(research))
         only_research = sorted(set(research) - set(sealed))
         diff = max(
-            [abs(float(sealed.get(k, 0.0)) - float(research.get(k, 0.0))) for k in set(sealed) | set(research)]
-            or [0.0]
+            [abs(float(sealed.get(k, 0.0)) - float(research.get(k, 0.0))) for k in set(sealed) | set(research)] or [0.0]
         )
         if only_sealed or only_research or diff > tolerance:
             diverged = True
