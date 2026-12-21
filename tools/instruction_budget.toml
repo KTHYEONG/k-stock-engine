@@ -41,6 +41,10 @@ file = ".agents/rules/domain.md"
 phrase = "Statistical Humility"
 
 [[retention]]
+file = ".agents/rules/domain.md"
+phrase = "Standard Evaluation Gate"
+
+[[retention]]
 file = ".agents/rules/logging.md"
 phrase = "[SYS]"
 

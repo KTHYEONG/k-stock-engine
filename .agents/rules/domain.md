@@ -26,6 +26,7 @@ paths:
 - **Statistical Humility:** Never present trial-and-error metrics as independent discoveries without explicit haircuts for trial multiplicity.
 - **Parameter Surface Robustness:** No knife-edge alpha; require stable plateaus across neighboring regimes.
 - **Strict Out-of-Sample Isolation:** Keep discovery/training and evaluation temporally separated; never leak validation statistics into model formulation.
+- **Standard Evaluation Gate:** A strategy or model change enters `/spec` or promotion only after `src/research/eval_api.compare` against the champion on the production pipeline; a scratch lab's numbers count only after `eval_api.lab_parity` passes. Promotion stays `challenge`/`promote`.
 
 ## 5. Tail-Risk & Ruin
 - **Conservation Law:** Ledgers (cash, asset units, fees, taxes) reconcile exactly in integer base units (KRW/cents) or `Decimal`; float valuations use `rtol`/`atol` (`pytest.approx`), never exact equality.
