@@ -22,20 +22,25 @@ from src.research.evaluation import EvaluationPolicy
 from src.research.pipeline import (
     EvaluationRun,
     Pipeline,
+    ScreenRun,
     StrategySpec,
     load_strategy_spec,
     strategy_spec_from_canonical_json,
 )
+from src.research.stats import PairedRiskDelta, paired_growth_tail_delta
 
 __all__ = [
     "ExploratoryComparison",
     "LabParity",
+    "ScreenComparison",
     "Stream",
     "compare",
     "evaluate",
     "lab_parity",
     "load_spec",
     "open_pipeline",
+    "screen",
+    "screen_compare",
 ]
 
 SpecLike = StrategySpec | Path | str
@@ -56,6 +61,14 @@ class LabParity:
     max_abs_diff: float
     mean_diff: float
     passed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenComparison:
+    candidate: ScreenRun
+    baseline: ScreenRun
+    stream: str
+    delta: PairedRiskDelta
 
 
 def open_pipeline(*, data_root: Path | None = None, scope_config: Path | None = None) -> Pipeline:
@@ -121,10 +134,58 @@ def compare(
     return ExploratoryComparison(decision=decision, candidate=candidate_run, baseline=baseline_run)
 
 
+def screen(
+    spec: SpecLike, *, pipeline: Pipeline | None = None, capital_krw: int | None = None,
+    data_root: Path | None = None, scope_config: Path | None = None,
+) -> ScreenRun:
+    """Screen one spec on the production pipeline; appends one screens.jsonl row, never the run registry."""
+    active = pipeline if pipeline is not None else open_pipeline(data_root=data_root, scope_config=scope_config)
+    return active.screen(load_spec(spec), capital_krw=capital_krw)
+
+
+def screen_compare(
+    candidate: SpecLike,
+    *,
+    baseline: SpecLike | None = None,
+    pipeline: Pipeline | None = None,
+    data_root: Path | None = None,
+    scope_config: Path | None = None,
+) -> ScreenComparison:
+    """Paired growth/tail delta of a screened candidate against the baseline (default: stored champion).
+
+    Advisory only: the champion store is never written and no ChallengeDecision is produced (each screen still
+    appends its trial row to screens.jsonl); ``compare`` (full evaluate) remains the gate before ``/spec``.
+    """
+    active = pipeline if pipeline is not None else open_pipeline(data_root=data_root, scope_config=scope_config)
+    protocol = active._ctx.protocol
+    store = _champion_store(active)
+    baseline_spec = with_seeds(_baseline_spec(store, baseline), tuple(protocol.champion.champion_seeds))
+    candidate_run = active.screen(load_spec(candidate))
+    baseline_run = active.screen(baseline_spec)
+    if candidate_run.sessions != baseline_run.sessions:
+        raise ValueError("candidate and baseline screens differ in sessions")
+    stream = candidate_run.card.objective_stream
+    policy = EvaluationPolicy.model_validate(protocol.evaluation.model_dump())
+    horizon = len(candidate_run.sessions) if protocol.champion.paired_horizon == "full" else policy.horizon_sessions
+    delta = paired_growth_tail_delta(
+        np.asarray(getattr(candidate_run, stream).log_returns, dtype=np.float64),
+        np.asarray(getattr(baseline_run, stream).log_returns, dtype=np.float64),
+        block=int(policy.block_sessions),
+        draws=int(policy.draws),
+        seed=int(policy.seed),
+        horizon=horizon,
+        sessions_per_year=int(policy.sessions_per_year),
+        alpha=float(protocol.champion.alpha),
+        tail_block_sessions=int(protocol.champion.tail_block_sessions),
+        tail_quantile=float(protocol.champion.tail_quantile),
+    )
+    return ScreenComparison(candidate=candidate_run, baseline=baseline_run, stream=stream, delta=delta)
+
+
 def lab_parity(
     lab_sessions: Sequence[date],
     lab_log_returns: Sequence[float] | NDArray[np.float64],
-    reference: EvaluationRun,
+    reference: EvaluationRun | ScreenRun,
     *,
     stream: Stream = "base",
     atol: float = 1e-9,
@@ -134,12 +195,18 @@ def lab_parity(
         raise ValueError(f"unknown stream {stream!r}; expected one of {_STREAMS}")
     if not math.isfinite(atol) or atol < 0.0:
         raise ValueError(f"atol must be finite and non-negative, got {atol}")
-    if tuple(lab_sessions) != tuple(reference.evidence.sessions):
+    if isinstance(reference, ScreenRun):
+        reference_sessions: tuple[date, ...] = reference.sessions
+        reference_streams = getattr(reference, stream)
+    else:
+        reference_sessions = tuple(reference.evidence.sessions)
+        reference_streams = getattr(reference.evidence, stream)
+    if tuple(lab_sessions) != reference_sessions:
         raise ValueError("lab sessions do not match the reference evaluation sessions")
     lab = np.asarray(lab_log_returns, dtype=np.float64)
     if not np.all(np.isfinite(lab)):
         raise ValueError("lab log returns must be finite")
-    ref = np.asarray(getattr(reference.evidence, stream).log_returns, dtype=np.float64)
+    ref = np.asarray(reference_streams.log_returns, dtype=np.float64)
     if lab.ndim != 1 or lab.shape != ref.shape:
         raise ValueError(f"lab returns shape {lab.shape} differs from reference shape {ref.shape}")
     diff = lab - ref

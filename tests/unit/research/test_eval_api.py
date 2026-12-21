@@ -12,9 +12,45 @@ import pytest
 
 from src.research import cli as cli_module
 from src.research import eval_api
-from src.research.champion import ChampionStore, with_seeds
-from src.research.pipeline import EvaluationRun, StrategySpec
-from tests.unit.research.test_champion import _decide, _protocol, _run, _sessions, _spec, _store_with_champion
+from src.research.champion import ChampionStore, _paired_risk_delta, with_seeds
+from src.research.evaluation import ScreenCard
+from src.research.pipeline import EvaluationRun, ScreenRun, StrategySpec
+from tests.unit.research.test_champion import (
+    _SPY,
+    _decide,
+    _evidence,
+    _policy,
+    _protocol,
+    _run,
+    _sessions,
+    _spec,
+    _store_with_champion,
+)
+
+
+def _screen_run(
+    spec: StrategySpec, sessions: list[date], *, drift: float, noise: float = 0.0, seed: int = 0
+) -> ScreenRun:
+    evidence = _evidence(sessions, drift=drift, noise=noise, seed=seed)
+    card = ScreenCard(
+        spec_hash=spec.spec_hash,
+        screen_id=f"screen-{spec.spec_hash[:12]}",
+        run_id=f"run-{spec.spec_hash[:12]}",
+        start=sessions[0],
+        end=sessions[-1],
+        objective_j=float(drift) * _SPY,
+        objective_stream="stress_slippage",
+        guards=(),
+        metrics={"g": float(drift) * _SPY, "mdd": -0.1},
+        yearly_growth={sessions[0].year: float(drift) * _SPY},
+    )
+    return ScreenRun(
+        card=card,
+        sessions=tuple(sessions),
+        base=evidence.base,
+        stress_slippage=evidence.stress_slippage,
+        stress_delay=evidence.stress_delay,
+    )
 
 
 class _FakePipeline:
@@ -27,6 +63,19 @@ class _FakePipeline:
     def evaluate(self, spec: StrategySpec, *, capital_krw: int | None = None) -> EvaluationRun:
         self.calls.append((spec, capital_krw))
         return _run(spec, self._sessions, drift=self._drifts.get(spec.spec_hash, 0.0012))
+
+    def screen(self, spec: StrategySpec, *, capital_krw: int | None = None) -> ScreenRun:
+        self.calls.append((spec, capital_krw))
+        return _screen_run(spec, self._sessions, drift=self._drifts.get(spec.spec_hash, 0.0012))
+
+
+class _ScreenMap(_FakePipeline):
+    def __init__(self, sessions: list[date], runs: dict[str, ScreenRun]) -> None:
+        super().__init__(sessions)
+        self._runs = runs
+
+    def screen(self, spec: StrategySpec, *, capital_krw: int | None = None) -> ScreenRun:
+        return self._runs[spec.spec_hash]
 
 
 def _patch_store(monkeypatch: pytest.MonkeyPatch, store: ChampionStore) -> None:
@@ -227,3 +276,104 @@ def test_lab_parity_uses_requested_stream() -> None:
 
     assert eval_api.lab_parity(sessions, delay, reference, stream="stress_delay").passed
     assert not eval_api.lab_parity(sessions, delay, reference, stream="base").passed
+
+
+def test_screen_passes_spec_and_capital() -> None:
+    sessions = _sessions()
+    spec = _spec(policy={"n": 20})
+    expected = _screen_run(spec, sessions, drift=0.001)
+
+    class _Recorder(_FakePipeline):
+        def screen(self, got: StrategySpec, *, capital_krw: int | None = None) -> ScreenRun:
+            assert got is spec
+            assert capital_krw == 5
+            return expected
+
+    assert eval_api.screen(spec, pipeline=_Recorder(sessions), capital_krw=5) is expected
+
+
+def test_screen_compare_uses_champion_by_default_and_saves_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, champion_spec, champion_run, _ = _store_with_champion(tmp_path)
+    sessions = _sessions()
+    candidate = _spec(policy={"n": 30})
+    saved = _decide(
+        challenger=_run(candidate, sessions, drift=0.0009),
+        champion=champion_run,
+        challenger_spec=candidate,
+        champion_spec=champion_spec,
+    )
+    store.save_decision(saved)
+    _patch_store(monkeypatch, store)
+    root = tmp_path / "champion"
+    before = _snapshot(store, root)
+
+    result = eval_api.screen_compare(
+        candidate, pipeline=_FakePipeline(sessions, {champion_spec.spec_hash: 0.0008}), data_root=tmp_path
+    )
+
+    assert _snapshot(store, root) == before
+    expected_hash = with_seeds(champion_spec, tuple(_protocol().champion.champion_seeds)).spec_hash
+    assert result.baseline.card.spec_hash == expected_hash
+    assert result.stream == "stress_slippage"
+
+
+def test_screen_compare_delta_matches_champion_paired_delta(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    protocol = _protocol()
+    candidate = _spec(policy={"n": 30})
+    baseline = _spec(policy={"n": 20})
+    cand_kw = {"drift": 0.0012, "noise": 0.002, "seed": 7}
+    base_kw = {"drift": 0.0008, "noise": 0.002, "seed": 3}
+    _patch_store(monkeypatch, ChampionStore(tmp_path / "champion"))
+    pipeline = _ScreenMap(
+        sessions,
+        {
+            candidate.spec_hash: _screen_run(candidate, sessions, **cand_kw),
+            baseline.spec_hash: _screen_run(baseline, sessions, **base_kw),
+        },
+    )
+
+    result = eval_api.screen_compare(candidate, baseline=baseline, pipeline=pipeline, data_root=tmp_path)
+
+    expected = _paired_risk_delta(
+        _run(candidate, sessions, drift=cand_kw["drift"], noise=cand_kw["noise"], seed=cand_kw["seed"]),
+        _run(baseline, sessions, drift=base_kw["drift"], noise=base_kw["noise"], seed=base_kw["seed"]),
+        stream="stress_slippage",
+        policy=_policy(protocol),
+        protocol=protocol,
+        alpha=float(protocol.champion.alpha),
+        horizon=int(_policy(protocol).horizon_sessions),
+    )
+    assert result.delta.growth == expected.growth
+    assert result.delta.tail == expected.tail
+
+
+def test_screen_compare_rejects_session_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = _sessions()
+    candidate = _spec(policy={"n": 30})
+    baseline = _spec(policy={"n": 20})
+    shifted = [*sessions[1:], date(2030, 1, 1)]
+    _patch_store(monkeypatch, ChampionStore(tmp_path / "champion"))
+    pipeline = _ScreenMap(
+        sessions,
+        {
+            candidate.spec_hash: _screen_run(candidate, sessions, drift=0.0012),
+            baseline.spec_hash: _screen_run(baseline, shifted, drift=0.0008),
+        },
+    )
+
+    with pytest.raises(ValueError, match="sessions"):
+        eval_api.screen_compare(candidate, baseline=baseline, pipeline=pipeline, data_root=tmp_path)
+
+
+def test_lab_parity_accepts_screen_run() -> None:
+    sessions = _sessions()
+    reference = _screen_run(_spec(policy={"n": 20}), sessions, drift=0.0008, noise=0.002, seed=5)
+    lab = np.array(reference.base.log_returns, copy=True)
+
+    parity = eval_api.lab_parity(sessions, lab, reference)
+
+    assert parity.passed
+    assert parity.max_abs_diff == 0.0
+    lab[5] += 1e-6
+    assert not eval_api.lab_parity(sessions, lab, reference).passed
