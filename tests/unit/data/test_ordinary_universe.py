@@ -9,6 +9,7 @@ import polars as pl
 import pytest
 
 from src.core.pit import BronzeReceipt, EvidenceKind, PITDataError
+from src.core.time import KRX_TZ
 from src.data.datasets import load_manifest, verify_dataset
 from src.data.ordinary_universe import ordinary_universe_snapshot, write_ordinary_universe_silver
 from tests.fixtures import seed_receipts
@@ -533,7 +534,7 @@ def _publish_master_records(bronze_root: Path, session: date, tickers: tuple[str
 
     records = [
         {
-            "ISU_SRT_CD": ticker, "ISU_CD": f"KR7{ticker}0001",
+            "ISU_SRT_CD": ticker, "ISU_CD": f"KR7{ticker}003",
             "KIND_STKCERT_TP_NM": "보통주", "SECUGRP_NM": "주권", "MKT_TP_NM": "KOSPI",
         }
         for ticker in tickers
@@ -704,3 +705,372 @@ def test_broker_grant_outside_calendar_or_without_carry_source_fails_closed(tmp_
             catalog=catalog, sessions=(date(2026, 3, 4), date(2026, 3, 5)), silver_root=tmp_path / "silver",
             broker_grant=stale, broker_market_names=("KOSPI",),  # type: ignore[arg-type]
         )
+
+
+def _publish_listing_master(bronze_root: Path, session: date, records: list[dict]) -> None:
+    import hashlib
+
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptIndexEntry
+    from tests.fixtures import seed_receipts
+
+    raw = json.dumps({"as_of": session.isoformat(), "records": records}, ensure_ascii=False).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    payload_path = bronze_root / "security_master" / digest / "payload.json"
+    payload_path.parent.mkdir(parents=True, exist_ok=True)
+    payload_path.write_bytes(raw)
+    seed_receipts(
+        ReceiptCatalog(bronze_root / "catalog"),
+        [ReceiptIndexEntry(
+            source="krx_security_master", natural_key=session.isoformat(), as_of=session,
+            fiscal_period=None, status=EvidenceStatus.SUCCESS, content_hash=digest,
+            retrieved_at=datetime(session.year, session.month, session.day, 12, 0, tzinfo=UTC),
+            payload_path=payload_path,
+        )],
+    )
+
+
+def _krx_record(ticker: str, name: str) -> dict:
+    return {
+        "ISU_SRT_CD": ticker, "ISU_CD": f"KR7{ticker}003", "ISU_NM": name,
+        "KIND_STKCERT_TP_NM": "보통주", "SECUGRP_NM": "주권", "MKT_TP_NM": "KOSPI",
+    }
+
+
+def _seed_listing(
+    bronze_root: Path, session: date, *, kis: list[tuple[str, str, str, str]],
+    ls_rows: list[dict], ls_only: bool = False, with_ls: bool = True,
+) -> str:
+    """Publish the evening KIS pair and LS master of ``session``; returns the listing digest of the session."""
+    import hashlib
+
+    from src.data.evidence_sources import KIS_STOCK_MASTER_SOURCE, LS_QUOTE_MASTER_SOURCE
+    from src.data.kis_listing import session_listing_digest
+    from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptIndexEntry
+    from tests.fixtures import seed_receipts
+    from tests.fixtures.kis_listing_fixtures import kis_envelope, kis_line, kis_member
+
+    catalog = ReceiptCatalog(bronze_root / "catalog")
+    retrieved = datetime(session.year, session.month, session.day, 18, 35, tzinfo=KRX_TZ)
+    entries: list[ReceiptIndexEntry] = []
+
+    def _payload(source: str, raw: bytes) -> tuple[str, Path]:
+        digest = hashlib.sha256(raw).hexdigest()
+        path = bronze_root / source / digest / "payload.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        return digest, path
+
+    if not ls_only:
+        filler = ("KOSDAQ", "086520", "에코프로", "20200101")
+        for market in ("kospi", "kosdaq"):
+            pairs = [item for item in kis if (item[0] == "KOSPI") == (market == "kospi")]
+            if market == "kosdaq":
+                pairs.append(filler)
+            lines = [
+                kis_line(market, ticker=ticker, isin=f"KR7{ticker}003", name=name, listed=listed)
+                for _kind, ticker, name, listed in pairs
+            ]
+            raw = kis_envelope(market, kis_member(lines))
+            digest, path = _payload(KIS_STOCK_MASTER_SOURCE, raw)
+            entries.append(ReceiptIndexEntry(
+                source=KIS_STOCK_MASTER_SOURCE, natural_key=f"{market}:{retrieved:%Y-%m-%dT%H%M}",
+                as_of=session, fiscal_period=None, status=EvidenceStatus.SUCCESS,
+                content_hash=digest, retrieved_at=retrieved, payload_path=path,
+            ))
+    if with_ls:
+        raw = json.dumps({"rows": ls_rows}, ensure_ascii=False).encode()
+        digest, path = _payload(LS_QUOTE_MASTER_SOURCE, raw)
+        entries.append(ReceiptIndexEntry(
+            source=LS_QUOTE_MASTER_SOURCE, natural_key=session.isoformat(), as_of=session,
+            fiscal_period=None, status=EvidenceStatus.SUCCESS, content_hash=digest,
+            retrieved_at=retrieved, payload_path=path,
+        ))
+    seed_receipts(catalog, entries)
+    return session_listing_digest(catalog, session)
+
+
+def _listing_grant(session: date, carry_from: date, digest: str):
+    from src.data.broker_grant import BrokerGrant
+
+    return BrokerGrant(
+        session=session, panel_path="unused", panel_sha256="a" * 64, series_content_hash="b" * 64,
+        universe_carry_from=carry_from, created_at="2026-03-05T16:00:00+09:00", listing_digest=digest,
+    )
+
+
+def _ls(*tickers: str, spac: dict[str, str] | None = None) -> list[dict]:
+    from tests.fixtures.kis_listing_fixtures import ls_master_row
+
+    return [ls_master_row(ticker, spac=(spac or {}).get(ticker, "N")) for ticker in tickers]
+
+
+DAY_A, DAY_B, DAY_C = date(2026, 3, 4), date(2026, 3, 5), date(2026, 3, 6)
+
+
+def test_new_listing_enters_universe(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("005930", "삼성전자")])
+    digest = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "005930", "삼성전자", "20200101"),
+                                               ("KOSPI", "000660", "에스케이하이닉스", "20200101")],
+                           ls_rows=_ls("005930", "000660"))
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+        broker_grant=_listing_grant(DAY_B, DAY_A, digest),
+    )
+    frame = pl.read_parquet(result / "session=2026-03-05/part.parquet")
+    added = frame.filter(pl.col("ticker") == "000660").row(0, named=True)
+    assert added["eligible"] is True
+    assert added["market"] == "KOSPI"
+    assert added["source_security_id"] == "KR7000660003"
+
+
+def test_delisted_leaves(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("005930", "삼성전자"), _krx_record("000660", "에스케이하이닉스")])
+    digest = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "005930", "삼성전자", "20200101"),
+                                               ("KOSPI", "000660", "에스케이하이닉스", "20200101")],
+                           ls_rows=_ls("005930"))
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+        broker_grant=_listing_grant(DAY_B, DAY_A, digest),
+    )
+    assert pl.read_parquet(result / "session=2026-03-05/part.parquet")["ticker"].to_list() == ["005930"]
+
+
+def test_existing_verdict_is_kept(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("012450", "AEROSPACE")])
+    digest = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "012450", "한화에어로스페이스", "20200101")],
+                           ls_rows=_ls("012450"))
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+        broker_grant=_listing_grant(DAY_B, DAY_A, digest),
+    )
+    row = pl.read_parquet(result / "session=2026-03-05/part.parquet").row(0, named=True)
+    assert (row["eligible"], row["exclusion_reason"]) == (False, "spac")
+
+
+def test_merged_spac_is_reclassified(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("402340", "테스트스팩1호")])
+    _seed_listing(bronze, DAY_A, kis=[], ls_rows=_ls("402340", spac={"402340": "Y"}), ls_only=True)
+    digest = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "402340", "테스트합병회사", "20200101")],
+                           ls_rows=_ls("402340"))
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+        broker_grant=_listing_grant(DAY_B, DAY_A, digest),
+    )
+    row = pl.read_parquet(result / "session=2026-03-05/part.parquet").row(0, named=True)
+    assert (row["eligible"], row["exclusion_reason"]) == (True, "eligible")
+
+
+def test_future_listing_not_eligible(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("005930", "삼성전자")])
+    digest = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "005930", "삼성전자", "20200101"),
+                                               ("KOSPI", "000660", "에스케이하이닉스", "20270101")],
+                           ls_rows=_ls("005930", "000660"))
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+        broker_grant=_listing_grant(DAY_B, DAY_A, digest),
+    )
+    row = pl.read_parquet(result / "session=2026-03-05/part.parquet").filter(pl.col("ticker") == "000660").row(0, named=True)
+    assert (row["eligible"], row["exclusion_reason"]) == (False, "not_listed_yet")
+
+
+def test_listing_digest_mismatch_raises(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("005930", "삼성전자")])
+    _seed_listing(bronze, DAY_B, kis=[("KOSPI", "005930", "삼성전자", "20200101")], ls_rows=_ls("005930"))
+    with pytest.raises(PITDataError, match="digest"):
+        materialize_ordinary_universe_from_catalog(
+            catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+            broker_grant=_listing_grant(DAY_B, DAY_A, "bronze:" + "0" * 64),
+        )
+
+
+def test_grant_without_listing_is_byte_identical(tmp_path: Path) -> None:
+    import hashlib
+
+    from src.data.broker_grant import BrokerGrant, grant_digest, write_broker_grant
+
+    grant = BrokerGrant(
+        session=DAY_B, panel_path="unused", panel_sha256="a" * 64, series_content_hash="b" * 64,
+        universe_carry_from=DAY_A, created_at="2026-03-05T16:00:00+09:00",
+    )
+    written = write_broker_grant(grant, state_root=tmp_path)
+    assert "listing_digest" not in written.read_text(encoding="utf-8")
+    legacy = hashlib.sha256(("a" * 64 + "b" * 64 + DAY_A.isoformat()).encode("utf-8")).hexdigest()
+    assert grant_digest(grant) == legacy
+
+
+def test_chain_of_three_granted_sessions(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("005930", "삼성전자"), _krx_record("000660", "에스케이하이닉스")])
+    kospi = [("KOSPI", "005930", "삼성전자", "20200101"), ("KOSPI", "000660", "에스케이하이닉스", "20200101")]
+    digest_b = _seed_listing(bronze, DAY_B, kis=kospi, ls_rows=_ls("005930", "000660"))
+    digest_c = _seed_listing(bronze, DAY_C, kis=kospi[:1], ls_rows=_ls("005930"))
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B, DAY_C), silver_root=tmp_path / "silver",
+        broker_grants=(_listing_grant(DAY_B, DAY_A, digest_b), _listing_grant(DAY_C, DAY_B, digest_c)),
+    )
+    assert pl.read_parquet(result / "session=2026-03-05/part.parquet")["ticker"].to_list() == ["000660", "005930"]
+    assert pl.read_parquet(result / "session=2026-03-06/part.parquet")["ticker"].to_list() == ["005930"]
+
+
+def test_new_listing_spac_and_unknown_date_are_not_eligible(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+    from tests.fixtures.kis_listing_fixtures import ls_master_row
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("005930", "삼성전자")])
+    digest = _seed_listing(
+        bronze, DAY_B,
+        kis=[("KOSPI", "005930", "삼성전자", "20200101"), ("KOSPI", "035420", "네이버", "20200101"),
+             ("KOSPI", "000660", "에스케이하이닉스", "00000000")],
+        ls_rows=[ls_master_row("005930"), ls_master_row("035420", spac="Y"), ls_master_row("000660")],
+    )
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+        broker_grant=_listing_grant(DAY_B, DAY_A, digest),
+    )
+    listed = pl.read_parquet(result / "session=2026-03-05/part.parquet")
+    reasons = dict(zip(listed["ticker"].to_list(), listed["exclusion_reason"].to_list(), strict=True))
+    assert reasons == {"000660": "unknown_listing_date", "005930": "eligible", "035420": "spac"}
+
+
+def test_prior_pre_listing_verdict_is_classified_again(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    record = _krx_record("000660", "에스케이하이닉스") | {"LIST_DD": "20260401"}
+    _publish_listing_master(bronze, DAY_A, [record])
+    digest = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "000660", "에스케이하이닉스", "20200101")],
+                           ls_rows=_ls("000660"))
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+        broker_grant=_listing_grant(DAY_B, DAY_A, digest),
+    )
+    assert pl.read_parquet(result / "session=2026-03-04/part.parquet").row(0, named=True)["exclusion_reason"] == "not_listed_yet"
+    assert pl.read_parquet(result / "session=2026-03-05/part.parquet").row(0, named=True)["eligible"] is True
+
+
+def test_listing_gaps_are_bounded(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    from src.data.kis_listing import listing_digest, session_kis_listing, session_ls_listing
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("005930", "삼성전자")])
+    one_gap = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "005930", "삼성전자", "20200101")],
+                            ls_rows=_ls("005930", "000660"))
+    result = materialize_ordinary_universe_from_catalog(
+        catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+        broker_grant=_listing_grant(DAY_B, DAY_A, one_gap),
+    )
+    assert pl.read_parquet(result / "session=2026-03-05/part.parquet")["ticker"].to_list() == ["005930"]
+    assert "KIS_GAP" in caplog.text
+
+    many = tmp_path / "many"
+    _publish_listing_master(many, DAY_A, [_krx_record("005930", "삼성전자")])
+    gaps = [f"{n:06d}" for n in range(1, 7)]
+    assert _seed_listing(many, DAY_B, kis=[("KOSPI", "005930", "삼성전자", "20200101")], ls_rows=_ls("005930", *gaps)) == ""
+    # Even a grant that names such a listing is rejected by the build.
+    many_catalog = ReceiptCatalog(many / "catalog")
+    kis, ls = session_kis_listing(many_catalog, DAY_B), session_ls_listing(many_catalog, DAY_B)
+    assert kis is not None
+    assert ls is not None
+    wide = listing_digest(kis[1], ls[1])
+    with pytest.raises(PITDataError, match="lacks 6"):
+        materialize_ordinary_universe_from_catalog(
+            catalog=ReceiptCatalog(many / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver-many",
+            broker_grant=_listing_grant(DAY_B, DAY_A, wide),
+        )
+
+
+def test_grant_listing_missing_raises(tmp_path: Path) -> None:
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_A, [_krx_record("005930", "삼성전자")])
+    with pytest.raises(PITDataError, match="listing is missing"):
+        materialize_ordinary_universe_from_catalog(
+            catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
+            broker_grant=_listing_grant(DAY_B, DAY_A, "bronze:" + "1" * 64),
+        )
+
+
+def test_listing_comparison_reports_counts_and_needs_all_sources(tmp_path: Path) -> None:
+    from src.data.receipt_catalog import ReceiptCatalog
+    from src.ops.jobs import _listing_comparison
+    from tests.fixtures.kis_listing_fixtures import ls_master_row
+
+    bronze = tmp_path / "bronze"
+    _publish_listing_master(bronze, DAY_B, [_krx_record("005930", "삼성전자"), _krx_record("000660", "에스케이하이닉스")])
+    _seed_listing(
+        bronze, DAY_B,
+        kis=[("KOSPI", "005930", "삼성전자", "20200101"), ("KOSPI", "035420", "네이버", "20200101")],
+        ls_rows=[ls_master_row("005930", spac="Y"), ls_master_row("035420")],
+    )
+    catalog = ReceiptCatalog(bronze / "catalog")
+    report = _listing_comparison(catalog, DAY_B)
+    assert report is not None
+    assert (report["listing_only_krx"], report["listing_only_broker"], report["eligible_diff"]) == (1, 1, 1)
+    assert report["samples"] == {
+        "listing_only_krx": ["000660"], "listing_only_broker": ["035420"], "eligible_diff": ["005930"],
+    }
+    assert _listing_comparison(catalog, DAY_A) is None
+    _seed_listing(bronze, DAY_A, kis=[("KOSPI", "005930", "삼성전자", "20200101")], ls_rows=[], with_ls=False)
+    assert _listing_comparison(catalog, DAY_A) is None
+    _seed_listing(bronze, DAY_C, kis=[("KOSPI", "005930", "삼성전자", "20200101")], ls_rows=[ls_master_row("005930")])
+    assert _listing_comparison(catalog, DAY_C) is None
+
+
+def test_damaged_listing_does_not_stop_the_comparison_job(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    from src.data.receipt_catalog import ReceiptCatalog
+    from src.ops.jobs import _listing_comparison
+
+    # Given: an LS master without a single ordinary equity row
+    bronze = tmp_path / "bronze"
+    _seed_listing(bronze, DAY_B, kis=[("KOSPI", "005930", "삼성전자", "20200101")], ls_rows=[])
+    with caplog.at_level("WARNING"):
+        assert _listing_comparison(ReceiptCatalog(bronze / "catalog"), DAY_B) is None
+    assert "status=COMPARE_SKIPPED" in caplog.text
+
+
+def test_listing_comparison_counts_without_eligibility_change() -> None:
+    from src.data.kis_listing import KisListingRow
+    from src.data.ordinary_universe import OrdinaryUniverseSnapshot, listing_comparison
+
+    rows = pl.DataFrame(
+        [{"session": DAY_B, "ticker": "005930", "eligible": True, "exclusion_reason": "eligible"}],
+        schema={"session": pl.Date, "ticker": pl.String, "eligible": pl.Boolean, "exclusion_reason": pl.String},
+    )
+    snapshot = OrdinaryUniverseSnapshot(DAY_B, "h", rows)
+    listing = KisListingRow("005930", "KR7005930003", "삼성전자", "KOSPI", "ST", False, date(2020, 1, 1), 1)
+    report = listing_comparison(snapshot, kis={"005930": listing}, ls={"005930": {"spac_gubun": "N"}})
+    assert (report["listing_only_krx"], report["listing_only_broker"], report["eligible_diff"]) == (0, 0, 0)

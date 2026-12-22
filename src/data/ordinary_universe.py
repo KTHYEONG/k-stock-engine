@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import polars as pl
 
@@ -24,12 +25,29 @@ from src.data.datasets import (
     publish_dataset,
 )
 from src.data.evidence_sources import DBSEC_TICKER_MASTER_SOURCE, KRX_SECURITY_MASTER_SOURCE
+from src.data.kis_listing import (
+    MAX_LISTING_GAPS,
+    KisListingRow,
+    listing_digest,
+    session_kis_listing,
+    session_ls_listing,
+)
 from src.data.payload_store import read_payload
 from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
 
 REVISION = "krx-ordinary-equity-v1"
 _MARKETS = frozenset({"KOSPI", "KOSDAQ"})
 _DATED_SOURCE = re.compile(r"^KRX:historical-master:(\d{4}-\d{2}-\d{2})$")
+_GROUP_BY_CODE: Final = {
+    "ST": "주권",
+    "RT": "부동산투자회사",
+    "FS": "외국주권",
+    "DR": "주식예탁증권",
+    "IF": "사회간접자본투융자회사",
+    "MF": "투자회사",
+}
+_SAMPLE_LIMIT: Final = 10
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +416,150 @@ def _carried_snapshot(
     return OrdinaryUniverseSnapshot(broker_grant.session, digest, frame)
 
 
+def _new_verdict(listing: KisListingRow, ls_row: Mapping[str, Any], *, session: date) -> dict[str, Any]:
+    """Eligibility of a listing seen for the first time, with the same reason order as ``classify_krx_master_row``."""
+    share_kind = "보통주" if listing.ticker.endswith("0") else "기타"
+    security_group = _GROUP_BY_CODE.get(listing.group, "")
+    eligible, reason = classify_krx_master_row(
+        {
+            "KIND_STKCERT_TP_NM": share_kind,
+            "SECUGRP_NM": security_group,
+            "MKT_TP_NM": listing.market,
+            "ISU_NM": listing.name,
+        }
+    )
+    if eligible and str(ls_row.get("spac_gubun") or "").strip() == "Y":
+        eligible, reason = False, "spac"
+    if eligible and listing.listed_on is None:
+        eligible, reason = False, "unknown_listing_date"
+    if eligible and listing.listed_on is not None and listing.listed_on > session:
+        eligible, reason = False, "not_listed_yet"
+    return {
+        "share_kind": share_kind,
+        "security_group": security_group,
+        "eligible": eligible,
+        "exclusion_reason": reason,
+    }
+
+
+def _keeps_verdict(
+    prior_row: Mapping[str, Any], ls_row: Mapping[str, Any], prior_ls: Mapping[str, Mapping[str, Any]] | None
+) -> bool:
+    """A stored verdict stands unless it was a pre-listing or a since-merged SPAC exclusion."""
+    reason = prior_row["exclusion_reason"]
+    if reason == "not_listed_yet":
+        return False
+    if reason == "spac" and prior_ls is not None:
+        before = prior_ls.get(str(prior_row["ticker"]))
+        if before is not None and str(before.get("spac_gubun") or "").strip() == "Y":
+            return str(ls_row.get("spac_gubun") or "").strip() != "N"
+    return True
+
+
+def _listed_snapshot(
+    prior: OrdinaryUniverseSnapshot,
+    *,
+    broker_grant: BrokerGrant,
+    kis: Mapping[str, KisListingRow],
+    ls: Mapping[str, Mapping[str, Any]],
+    prior_ls: Mapping[str, Mapping[str, Any]] | None,
+) -> OrdinaryUniverseSnapshot:
+    """Universe of a granted session from the LS listing (membership) and the KIS capture (attributes)."""
+    session = broker_grant.session
+    missing = sorted(set(ls) - set(kis))
+    if len(missing) > MAX_LISTING_GAPS:
+        raise PITDataError(f"KIS master lacks {len(missing)} listed tickers for {session.isoformat()}")
+    if missing:
+        _LOG.warning("[DATA] stage=broker_universe status=KIS_GAP session=%s missing=%d", session.isoformat(), len(missing))
+    tickers = sorted(set(ls) & set(kis))
+    available_at = datetime.combine(session, time(15, 30), tzinfo=KRX_TZ)
+    digest = grant_digest(broker_grant)
+    prior_rows = {str(row["ticker"]): row for row in prior.rows.iter_rows(named=True)}
+    rows: list[dict[str, Any]] = []
+    for ticker in tickers:
+        listing = kis[ticker]
+        old = prior_rows.get(ticker)
+        if old is not None and _keeps_verdict(old, ls[ticker], prior_ls):
+            verdict = {key: old[key] for key in ("share_kind", "security_group", "eligible", "exclusion_reason")}
+        else:
+            verdict = _new_verdict(listing, ls[ticker], session=session)
+        rows.append(
+            {
+                "session": session,
+                "instrument_id": f"KRX:{ticker}",
+                "ticker": ticker,
+                "source_security_id": listing.isin,
+                "market": listing.market,
+                **verdict,
+                "available_at": available_at,
+                "source_hash": digest,
+                "policy_version": REVISION,
+            }
+        )
+    added = len(set(tickers) - set(prior_rows))
+    removed = len(set(prior_rows) - set(tickers))
+    eligible = sum(1 for row in rows if row["eligible"])
+    _LOG.info(
+        "[DATA] stage=broker_universe session=%s rows=%d eligible=%d added=%d removed=%d",
+        session.isoformat(),
+        len(rows),
+        eligible,
+        added,
+        removed,
+    )
+    frame = pl.DataFrame(rows, schema=prior.rows.schema).sort("ticker")
+    return OrdinaryUniverseSnapshot(session, digest, frame)
+
+
+def _listing_carried_snapshot(
+    catalog: ReceiptCatalog, prior: OrdinaryUniverseSnapshot, *, broker_grant: BrokerGrant
+) -> OrdinaryUniverseSnapshot:
+    """Granted session universe from the session listings, after the grant's listing digest is re-verified."""
+    session = broker_grant.session
+    kis = session_kis_listing(catalog, session)
+    ls = session_ls_listing(catalog, session)
+    if kis is None or ls is None:
+        raise PITDataError(f"broker grant listing is missing for {session.isoformat()}")
+    if listing_digest(kis[1], ls[1]) != broker_grant.listing_digest:
+        raise PITDataError(f"broker grant listing digest conflicts for {session.isoformat()}")
+    prior_listing = session_ls_listing(catalog, broker_grant.universe_carry_from)
+    return _listed_snapshot(
+        prior,
+        broker_grant=broker_grant,
+        kis=kis[0],
+        ls=ls[0],
+        prior_ls=prior_listing[0] if prior_listing is not None else None,
+    )
+
+
+def listing_comparison(
+    krx: OrdinaryUniverseSnapshot,
+    *,
+    kis: Mapping[str, KisListingRow],
+    ls: Mapping[str, Mapping[str, Any]],
+) -> dict[str, object]:
+    """Informational diff of the KRX master page against the listing-derived universe of the same session."""
+    listed = set(ls) & set(kis)
+    krx_by = {str(row["ticker"]): row for row in krx.rows.iter_rows(named=True)}
+    only_krx = sorted(set(krx_by) - listed)
+    only_listing = sorted(listed - set(krx_by))
+    eligible_diff = sorted(
+        ticker
+        for ticker in set(krx_by) & listed
+        if _new_verdict(kis[ticker], ls[ticker], session=krx.session)["eligible"] != krx_by[ticker]["eligible"]
+    )
+    return {
+        "listing_only_krx": len(only_krx),
+        "listing_only_broker": len(only_listing),
+        "eligible_diff": len(eligible_diff),
+        "samples": {
+            "listing_only_krx": only_krx[:_SAMPLE_LIMIT],
+            "listing_only_broker": only_listing[:_SAMPLE_LIMIT],
+            "eligible_diff": eligible_diff[:_SAMPLE_LIMIT],
+        },
+    }
+
+
 def materialize_ordinary_universe_from_catalog(
     *,
     catalog: ReceiptCatalog,
@@ -440,8 +602,11 @@ def materialize_ordinary_universe_from_catalog(
         prior = by_day.get(grant.universe_carry_from)
         if prior is None:
             raise PITDataError(f"broker grant carry-from session has no security_master snapshot for {carried_day}")
-        tickers = _broker_master_tickers(catalog, session=grant.session, market_names=broker_market_names)
-        snap = _carried_snapshot(prior, broker_grant=grant, tickers=tickers)
+        if grant.listing_digest:
+            snap = _listing_carried_snapshot(catalog, prior, broker_grant=grant)
+        else:
+            tickers = _broker_master_tickers(catalog, session=grant.session, market_names=broker_market_names)
+            snap = _carried_snapshot(prior, broker_grant=grant, tickers=tickers)
         by_day[carried_day] = snap
         ordered.append(snap)
     ordered.sort(key=lambda snapshot: snapshot.session)

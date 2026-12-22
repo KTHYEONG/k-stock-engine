@@ -13,9 +13,11 @@ import pytest
 from src.core.pit import PITDataError
 from src.core.time import KRX_TZ
 from src.data import broker_daily_panel as panel
-from src.data import dbsec_reconcile
+from src.data import dbsec_reconcile, kis_listing
+from src.data.kis_listing import KisListingRow
 from src.data.daily_market_silver import _SCHEMA, PriceState, _classify
 from src.data.evidence_sources import (
+    KIS_STOCK_MASTER_SOURCE,
     DBSEC_CLOSING_BAR_SOURCE,
     DBSEC_DAILY_CHART_SOURCE,
     LS_CLOSE_QUOTE_SOURCE,
@@ -23,6 +25,7 @@ from src.data.evidence_sources import (
     LS_QUOTE_MASTER_SOURCE,
 )
 from src.data.receipt_catalog import EvidenceStatus, ReceiptIndexEntry
+from tests.fixtures.kis_listing_fixtures import kis_envelope, kis_line, kis_member
 
 SESSION = date(2026, 12, 10)
 PREVIOUS = date(2026, 12, 9)
@@ -31,7 +34,7 @@ ISO = SESSION.isoformat()
 
 class FakeCatalog:
     def __init__(self) -> None:
-        self.entries: dict[str, dict[str, ReceiptIndexEntry]] = {}
+        self.table: dict[str, dict[str, ReceiptIndexEntry]] = {}
         self.payloads: dict[str, bytes] = {}
 
     def put(self, source: str, key: str, rows: list[dict[str, Any]] | None, *, status: EvidenceStatus | None = None) -> None:
@@ -49,11 +52,28 @@ class FakeCatalog:
             retrieved_at=datetime(2026, 12, 10, 21, 0, tzinfo=KRX_TZ),
             payload_path=Path(path),
         )
-        self.entries.setdefault(source, {})[key] = entry
+        self.table.setdefault(source, {})[key] = entry
+
+    def put_raw(self, source: str, key: str, raw: bytes, *, retrieved: datetime) -> None:
+        path = f"/fake/{source}/{key}.json"
+        self.payloads[path] = raw
+        self.table.setdefault(source, {})[key] = ReceiptIndexEntry(
+            source=source,
+            natural_key=key,
+            as_of=retrieved.date(),
+            fiscal_period=None,
+            status=EvidenceStatus.SUCCESS,
+            content_hash=hashlib.sha256(raw).hexdigest(),
+            retrieved_at=retrieved,
+            payload_path=Path(path),
+        )
 
     def latest(self, *, source: str, natural_keys: Any) -> dict[str, ReceiptIndexEntry]:
-        table = self.entries.get(source, {})
+        table = self.table.get(source, {})
         return {key: table[key] for key in natural_keys if key in table}
+
+    def entries(self, *, source: str) -> list[ReceiptIndexEntry]:
+        return list(self.table.get(source, {}).values())
 
 
 @pytest.fixture
@@ -65,7 +85,20 @@ def payloads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeCatalog:
 
     monkeypatch.setattr(panel, "read_payload", _read)
     monkeypatch.setattr(dbsec_reconcile, "read_payload", _read)
+    monkeypatch.setattr(kis_listing, "read_payload", _read)
     return catalog
+
+
+def _put_kis(catalog: FakeCatalog, *, kospi: tuple[str, str] | None = None, kosdaq: tuple[str, str] | None = None) -> None:
+    """Evening KIS captures of ``SESSION``; each argument is (ticker, listed thousands) for that market."""
+    retrieved = datetime(2026, 12, 10, 18, 35, tzinfo=KRX_TZ)
+    for market, pair in (("kospi", kospi), ("kosdaq", kosdaq)):
+        if pair is None:
+            continue
+        ticker, thousands = pair
+        line = kis_line(market, ticker=ticker, isin=f"KR7{ticker}003", name="테스트", thousands=thousands)
+        raw = kis_envelope(market, kis_member([line]))
+        catalog.put_raw(KIS_STOCK_MASTER_SOURCE, f"{market}:{retrieved:%Y-%m-%dT%H%M}", raw, retrieved=retrieved)
 
 
 def _populate(catalog: FakeCatalog, *, base: int = 1000, value_tickers: tuple[str, ...] = ("000001", "000002")) -> None:
@@ -151,7 +184,7 @@ def test_full_evidence_builds_schema_plus_source(payloads: FakeCatalog, tmp_path
 
 def test_missing_receipt_returns_none(payloads: FakeCatalog, tmp_path: Path) -> None:
     _populate(payloads)
-    payloads.entries.pop(LS_DAILY_QUOTE_SOURCE)
+    payloads.table.pop(LS_DAILY_QUOTE_SOURCE)
     silver = _silver_root(tmp_path, listed={"000001": 1000})
 
     assert _build(payloads, silver) is None
@@ -159,7 +192,7 @@ def test_missing_receipt_returns_none(payloads: FakeCatalog, tmp_path: Path) -> 
 
 def test_requires_close_snapshot_receipt(payloads: FakeCatalog, tmp_path: Path) -> None:
     _populate(payloads)
-    payloads.entries.pop(LS_CLOSE_QUOTE_SOURCE)
+    payloads.table.pop(LS_CLOSE_QUOTE_SOURCE)
 
     assert _build(payloads, _silver_root(tmp_path, listed={"000001": 1000})) is None
 
@@ -313,6 +346,7 @@ def _compare_row(ticker: str, **overrides: object) -> dict[str, Any]:
         "volume": 500,
         "trading_value": 2_000_000,
         "market_cap": 1_050_000,
+        "listed_shares": 1000,
     }
     row.update(overrides)
     return row
@@ -390,12 +424,12 @@ def test_reconciliation_written_once(tmp_path: Path) -> None:
 
 
 def _mutate_row(payloads: FakeCatalog, source: str, key: str, mutate: Any) -> None:
-    entry = payloads.entries[source][key]
+    entry = payloads.table[source][key]
     document = json.loads(payloads.payloads[str(entry.payload_path)])
     mutate(document["rows"][0])
     raw = json.dumps(document, sort_keys=True).encode("utf-8")
     payloads.payloads[str(entry.payload_path)] = raw
-    payloads.entries[source][key] = replace(entry, content_hash=hashlib.sha256(raw).hexdigest())
+    payloads.table[source][key] = replace(entry, content_hash=hashlib.sha256(raw).hexdigest())
 
 
 @pytest.mark.parametrize(
@@ -409,9 +443,9 @@ def test_optional_int_accepts_only_plain_integers(value: object, expected: int |
 @pytest.mark.parametrize("raw", [b"{", b'{"rows": 1}', b'{"rows": [1]}'])
 def test_malformed_broker_envelope_fails_closed(payloads: FakeCatalog, tmp_path: Path, raw: bytes) -> None:
     _populate(payloads)
-    entry = payloads.entries[LS_QUOTE_MASTER_SOURCE][ISO]
+    entry = payloads.table[LS_QUOTE_MASTER_SOURCE][ISO]
     payloads.payloads[str(entry.payload_path)] = raw
-    payloads.entries[LS_QUOTE_MASTER_SOURCE][ISO] = replace(entry, content_hash=hashlib.sha256(raw).hexdigest())
+    payloads.table[LS_QUOTE_MASTER_SOURCE][ISO] = replace(entry, content_hash=hashlib.sha256(raw).hexdigest())
 
     with pytest.raises(PITDataError):
         _build(payloads, _silver_root(tmp_path, listed={"000001": 1000}))
@@ -419,8 +453,8 @@ def test_malformed_broker_envelope_fails_closed(payloads: FakeCatalog, tmp_path:
 
 def test_envelope_hash_mismatch_fails_closed(payloads: FakeCatalog, tmp_path: Path) -> None:
     _populate(payloads)
-    entry = payloads.entries[LS_DAILY_QUOTE_SOURCE][ISO]
-    payloads.entries[LS_DAILY_QUOTE_SOURCE][ISO] = replace(entry, content_hash="0" * 64)
+    entry = payloads.table[LS_DAILY_QUOTE_SOURCE][ISO]
+    payloads.table[LS_DAILY_QUOTE_SOURCE][ISO] = replace(entry, content_hash="0" * 64)
 
     with pytest.raises(PITDataError):
         _build(payloads, _silver_root(tmp_path, listed={"000001": 1000}))
@@ -428,11 +462,11 @@ def test_envelope_hash_mismatch_fails_closed(payloads: FakeCatalog, tmp_path: Pa
 
 def test_incomplete_evidence_returns_none(payloads: FakeCatalog, tmp_path: Path) -> None:
     _populate(payloads)
-    payloads.entries[LS_QUOTE_MASTER_SOURCE].pop(ISO)
+    payloads.table[LS_QUOTE_MASTER_SOURCE].pop(ISO)
     assert _build(payloads, _silver_root(tmp_path, listed={"000001": 1000})) is None
 
     _populate(payloads)
-    payloads.entries[DBSEC_CLOSING_BAR_SOURCE].pop(f"{ISO}:000002")
+    payloads.table[DBSEC_CLOSING_BAR_SOURCE].pop(f"{ISO}:000002")
     assert _build(payloads, _silver_root(tmp_path, listed={"000001": 1000})) is None
 
 
@@ -505,3 +539,50 @@ def test_carry_scan_stops_once_all_tickers_are_carried(payloads: FakeCatalog, tm
     assert panel._carried_listed_shares(silver, "ds_daily", SESSION, ["000001"]) == {"000001": 1000}
     assert panel._carried_listed_shares(silver, None, SESSION, ["000001"]) == {}
     assert panel._carried_listed_shares(tmp_path / "absent", "ds_daily", SESSION, ["000001"]) == {}
+
+
+def _listing_row(thousands: int | None) -> KisListingRow:
+    return KisListingRow(
+        ticker="000001", isin="KR7000001003", name="테스트", market="KOSPI", group="ST",
+        administrative=False, listed_on=None, listed_shares_thousands=thousands,
+    )
+
+
+def test_shares_keep_exact_value_when_thousands_match() -> None:
+    assert panel._listed_shares(1234, _listing_row(1)) == 1234
+    assert panel._listed_shares(None, None) is None
+
+
+def test_capital_increase_updates_shares_and_cap(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    silver = _silver_root(tmp_path, listed={"000001": 1000, "000002": 300})
+    _put_kis(payloads, kospi=("000001", "2"), kosdaq=("000002", "300"))
+
+    frame = _build(payloads, silver)
+
+    assert frame is not None
+    first = frame.filter(pl.col("ticker") == "000001").row(0, named=True)
+    assert first["listed_shares"] == 2000
+    assert first["market_cap"] == 1050 * 2000
+
+
+def test_new_ticker_gets_shares(payloads: FakeCatalog, tmp_path: Path) -> None:
+    _populate(payloads)
+    silver = _silver_root(tmp_path, listed={"000001": 1000})
+    _put_kis(payloads, kospi=("000001", "1"), kosdaq=("000002", "300"))
+
+    frame = _build(payloads, silver)
+
+    assert frame is not None
+    second = frame.filter(pl.col("ticker") == "000002").row(0, named=True)
+    assert second["listed_shares"] == 300_000
+    assert second["market_cap"] == 1900 * 300_000
+
+
+def test_listed_shares_within_1000_rate_is_informational() -> None:
+    krx = pl.DataFrame([_compare_row("A", listed_shares=1000), _compare_row("B", listed_shares=5000)])
+    broker = pl.DataFrame([_compare_row("A", listed_shares=2500), _compare_row("B", listed_shares=5000)])
+
+    report = panel.compare_broker_session(broker=broker, krx=krx, session=SESSION)
+
+    assert report["listed_shares_within_1000_rate"] == 0.5

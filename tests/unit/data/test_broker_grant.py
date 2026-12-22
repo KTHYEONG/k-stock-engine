@@ -316,3 +316,16 @@ def test_active_grant_chain_and_legacy_single_wrappers(tmp_path: Path) -> None:
     assert tuple(g.session for g in chain) == (d1, d2)
     assert with_broker_session((d1,), g2) == (d1, d2)
     assert broker_carried_session(_catalog(tmp_path), sessions=(d1, d2), broker_grant=g2) == d2
+
+
+def test_listing_digest_roundtrip_and_legacy_digest(tmp_path: Path) -> None:
+    legacy = _grant()
+    listed = _grant(listing_digest="bronze:" + "c" * 64)
+    assert grant_digest(listed) != grant_digest(legacy)
+    assert grant_digest(_grant(listing_digest="")) == grant_digest(legacy)
+
+    write_broker_grant(listed, state_root=tmp_path / "listed")
+    write_broker_grant(legacy, state_root=tmp_path / "legacy")
+    catalog = ReceiptCatalog(tmp_path / "catalog")
+    assert load_active_grant(state_root=tmp_path / "listed", catalog=catalog) == listed
+    assert "listing_digest" not in (tmp_path / "legacy" / GRANT_DIR / "session=2026-03-05.json").read_text(encoding="utf-8")

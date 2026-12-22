@@ -24,6 +24,7 @@ from src.data.evidence_sources import (
     LS_DAILY_QUOTE_SOURCE,
     LS_QUOTE_MASTER_SOURCE,
 )
+from src.data.kis_listing import KisListingRow, session_kis_rows
 from src.data.payload_store import read_payload
 from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptIndexEntry
 
@@ -137,6 +138,16 @@ def _carried_listed_shares(
     return carried
 
 
+def _listed_shares(carried: int | None, listing: KisListingRow | None) -> int | None:
+    """Exact carried shares while they agree with the KIS capture in thousands, else the capture's value."""
+    if listing is None or listing.listed_shares_thousands is None:
+        return carried
+    thousands = listing.listed_shares_thousands
+    if carried is not None and carried // 1000 == thousands:
+        return carried
+    return thousands * 1000
+
+
 def _missing_reason(
     *, base: int | None, market: str | None, close: int | None, daily: Sequence[int | None], value: int | None, listed: int | None
 ) -> str | None:
@@ -212,9 +223,13 @@ def build_broker_session_frame(
         str(row["ticker"]): row for row in load_dbsec_session_rows(catalog, session, ticker_list).iter_rows(named=True)
     }
     carried = _carried_listed_shares(silver_root, daily_market_id, session, ticker_list)
+    kis_listing = session_kis_rows(catalog, session)
+    kis_rows = kis_listing[0] if kis_listing is not None else {}
     receipt_hashes = sorted(
         [quote_master.content_hash, daily_quote.content_hash, close_quote.content_hash, *(e.content_hash for e in db_receipts)]
     )
+    if kis_listing is not None:
+        receipt_hashes = sorted([*receipt_hashes, kis_listing[1]])
     source_hash = hashlib.sha256("\n".join(receipt_hashes).encode("utf-8")).hexdigest()
     available_at = datetime.combine(session, _POLICY.available_time, tzinfo=KRX_TZ)
 
@@ -230,7 +245,7 @@ def build_broker_session_frame(
         )
         volume = db["db_volume"]
         value = _optional_int(value_row.get("value"))
-        listed = carried.get(ticker)
+        listed = _listed_shares(carried.get(ticker), kis_rows.get(ticker))
         reason = conflict or _missing_reason(
             base=base,
             market=market,
@@ -357,6 +372,12 @@ def compare_broker_session(*, broker: pl.DataFrame, krx: pl.DataFrame, session: 
         ]
         for label, quantile in quantiles:
             report[f"{name}_{label}"] = _quantile(diffs, quantile)
+    within = [
+        abs(int(broker_by[t]["listed_shares"]) - int(krx_by[t]["listed_shares"])) < 1000
+        for t in tradable
+        if broker_by[t]["listed_shares"] is not None and krx_by[t]["listed_shares"] is not None
+    ]
+    report["listed_shares_within_1000_rate"] = sum(within) / len(within) if within else None
     report["samples"] = samples
     return report
 

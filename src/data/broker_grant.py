@@ -54,6 +54,7 @@ class BrokerGrant:
     series_content_hash: str
     universe_carry_from: date
     created_at: str
+    listing_digest: str = ""
 
 
 def _grant_path(state_root: Path, session: date) -> Path:
@@ -69,6 +70,8 @@ def _encode(grant: BrokerGrant) -> str:
         "universe_carry_from": grant.universe_carry_from.isoformat(),
         "created_at": grant.created_at,
     }
+    if grant.listing_digest:
+        document["listing_digest"] = grant.listing_digest
     return json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n"
 
 
@@ -87,6 +90,7 @@ def _decode(raw: str, *, source: str) -> BrokerGrant:
             series_content_hash=str(document["series_content_hash"]),
             universe_carry_from=date.fromisoformat(str(document["universe_carry_from"])),
             created_at=str(document["created_at"]),
+            listing_digest=str(document.get("listing_digest", "")),
         )
     except (KeyError, ValueError) as exc:
         raise PITDataError(f"broker grant is malformed: {source}") from exc
@@ -117,6 +121,8 @@ def grant_digest(grant: BrokerGrant | None) -> str:
     if grant is None:
         return ""
     material = grant.panel_sha256 + grant.series_content_hash + grant.universe_carry_from.isoformat()
+    if grant.listing_digest:
+        material += grant.listing_digest
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 

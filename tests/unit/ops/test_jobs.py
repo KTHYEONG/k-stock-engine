@@ -3351,6 +3351,9 @@ class _ReconcileCatalog:
         table = self._entries.get(source, {})
         return {key: table[key] for key in natural_keys if key in table}  # type: ignore[attr-defined]
 
+    def entries(self, *, source: str) -> list[SimpleNamespace]:
+        return list(self._entries.get(source, {}).values())
+
 
 def _reconcile_fixture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, krx_hash: str, partition_hash: str,
@@ -3630,6 +3633,20 @@ def test_broker_shadow_marks_missed_and_compares_once(tmp_path: Path, monkeypatc
     }
 
 
+def test_broker_shadow_writes_listing_comparison_into_compare_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    prior = DAY - timedelta(days=1)
+    runtime = _shadow_runtime(
+        tmp_path, monkeypatch, sessions=(prior, DAY), ls_sessions=(prior,), krx_sessions=(prior,), panel_sessions=(prior,),
+    )
+    listing = {"listing_only_krx": 0, "listing_only_broker": 1, "eligible_diff": 0, "samples": {}}
+    monkeypatch.setattr(jobs, "_listing_comparison", lambda catalog, session: listing)
+
+    jobs._broker_shadow(runtime, now=_morning_now())
+
+    compare = json.loads((tmp_path / "state" / "broker_shadow" / "compare" / f"{prior.isoformat()}.json").read_text())
+    assert compare["listing"] == listing
+
+
 def test_broker_shadow_writes_newest_panel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import src.data.broker_daily_panel as panel_module
 
@@ -3885,11 +3902,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 class _SealCatalog:
     def __init__(self, entries: dict[str, dict[str, SimpleNamespace]]) -> None:
-        self.entries = entries
+        self._table = entries
 
     def latest(self, *, source: str, natural_keys: object) -> dict[str, SimpleNamespace]:
-        table = self.entries.get(source, {})
+        table = self._table.get(source, {})
         return {key: table[key] for key in natural_keys if key in table}  # type: ignore[attr-defined]
+
+    def entries(self, *, source: str) -> list[SimpleNamespace]:
+        return list(self._table.get(source, {}).values())
 
 
 def _receipt(payload_path: Path | None = None, *, status: str = "SUCCESS", content_hash: str = "series-hash") -> SimpleNamespace:

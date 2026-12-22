@@ -1137,6 +1137,26 @@ def _series_shadow(runtime: DataRuntime, *, sessions: Sequence[date], now: datet
     return result
 
 
+def _listing_comparison(catalog: ReceiptCatalog, session: date) -> dict[str, object] | None:
+    """KRX master page against the KIS and LS listings of one session; None unless all three exist."""
+    from src.data.kis_listing import session_kis_rows, session_ls_listing
+    from src.data.ordinary_universe import catalog_master_receipts, listing_comparison, ordinary_universe_snapshot
+
+    kis = session_kis_rows(catalog, session)
+    if kis is None:
+        return None
+    try:
+        ls = session_ls_listing(catalog, session)
+        if ls is None:
+            return None
+        receipt = catalog_master_receipts(catalog, sessions=(session,))[0]
+        return listing_comparison(ordinary_universe_snapshot(receipt), kis=kis[0], ls=ls[0])
+    except PITDataError as exc:
+        # Informational only: damaged evidence of one session must not stop the nightly panel build.
+        _LOG.warning("[DATA] stage=broker_listing status=COMPARE_SKIPPED session=%s reason=%s", session.isoformat(), exc)
+        return None
+
+
 def _broker_shadow(runtime: DataRuntime, *, now: datetime) -> dict[str, object]:
     """Shadow-only broker daily panel: build the newest final session and compare every lookback session once."""
     import polars as pl
@@ -1201,6 +1221,9 @@ def _broker_shadow(runtime: DataRuntime, *, now: datetime) -> dict[str, object]:
         if krx is None or krx.height == 0:
             continue
         report = panel.compare_broker_session(broker=pl.read_parquet(panel_path), krx=krx, session=day)
+        listing = _listing_comparison(catalog, day)
+        if listing is not None:
+            report["listing"] = listing
         if panel.write_broker_compare(report, state_root=workspace.state_root, session=day) is None:
             continue
         compared.append(iso)
@@ -1536,6 +1559,7 @@ def _broker_seal_check_unguarded(root: Path, *, today: date, data_session: date,
     from src.data.dataset_registry import DatasetRegistry
     from src.data.datasets import file_sha256
     from src.data.evidence_sources import DBSEC_SERIES_CHART_SOURCE, DBSEC_TICKER_MASTER_SOURCE, KRX_DAILY_MARKET_SOURCE
+    from src.data.kis_listing import session_listing_digest
     from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
     from src.data.runtime import resolve_data_runtime
 
@@ -1627,6 +1651,9 @@ def _broker_seal_check_unguarded(root: Path, *, today: date, data_session: date,
         series_content_hash=series.content_hash,
         universe_carry_from=before_data,
         created_at=_aware(now).isoformat(),
+        listing_digest=session_listing_digest(
+            catalog, data_session, min_tickers=int(policy.min_tradable_share * krx_before.height)
+        ),
     )
     return BrokerSealCheck(allowed=True, reason="", grant=grant)
 
