@@ -10,12 +10,15 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
+
+if TYPE_CHECKING:
+    from src.data.broker_seal_eligibility import BrokerSealPolicy
 
 from src.core.digest import dataset_digest
 from src.core.pit import PITDataError
@@ -26,13 +29,17 @@ from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptInde
 __all__ = [
     "GRANT_DIR",
     "BrokerGrant",
+    "active_grant_chain",
     "broker_price",
     "broker_series_prices",
     "broker_whole_int",
     "fallback_session",
+    "fallback_sessions",
     "grant_digest",
     "load_active_grant",
+    "load_active_grants",
     "with_grant_input",
+    "with_grants_input",
     "write_broker_grant",
 ]
 
@@ -126,6 +133,18 @@ def fallback_session(
     return None if _krx_resolved(entries.get(grant.session.isoformat())) else grant.session
 
 
+def fallback_sessions(
+    grants: Sequence[BrokerGrant], *, calendar: Collection[date], entries: Mapping[str, ReceiptIndexEntry]
+) -> dict[date, BrokerGrant]:
+    """Map every certified calendar session lacking a SUCCESS receipt to its broker grant."""
+    resolved: dict[date, BrokerGrant] = {}
+    for grant in sorted(grants, key=lambda item: item.session):
+        day = fallback_session(grant, calendar=calendar, entries=entries)
+        if day is not None:
+            resolved[day] = grant
+    return resolved
+
+
 def with_grant_input(inputs: Mapping[str, str], broker_grant: BrokerGrant | None) -> dict[str, str]:
     """Dataset identity inputs plus the grant key, which exists only while a grant is active."""
     merged = dict(inputs)
@@ -134,11 +153,23 @@ def with_grant_input(inputs: Mapping[str, str], broker_grant: BrokerGrant | None
     return merged
 
 
-def load_active_grant(*, state_root: Path, catalog: ReceiptCatalog) -> BrokerGrant | None:
-    """Return the one grant whose session has no SUCCESS KRX daily-market receipt, or None."""
+def with_grants_input(inputs: Mapping[str, str], broker_grants: Sequence[BrokerGrant]) -> dict[str, str]:
+    """Dataset identity inputs for zero, one, or many active grants (byte-identical for 0 or 1)."""
+    ordered = tuple(sorted(broker_grants, key=lambda item: item.session))
+    if not ordered:
+        return dict(inputs)
+    if len(ordered) == 1:
+        return with_grant_input(inputs, ordered[0])
+    merged = dict(inputs)
+    merged["broker_grant"] = dataset_digest([grant_digest(grant) for grant in ordered])
+    return merged
+
+
+def load_active_grants(*, state_root: Path, catalog: ReceiptCatalog) -> tuple[BrokerGrant, ...]:
+    """Return every grant whose session has no SUCCESS KRX daily-market receipt, sorted ascending."""
     directory = Path(state_root) / GRANT_DIR
     if not directory.is_dir():
-        return None
+        return ()
     grants: list[BrokerGrant] = []
     for path in sorted(directory.glob("session=*.json")):
         try:
@@ -147,15 +178,35 @@ def load_active_grant(*, state_root: Path, catalog: ReceiptCatalog) -> BrokerGra
             raise PITDataError(f"broker grant is unreadable: {path.name}") from exc
         grants.append(_decode(raw, source=path.name))
     if not grants:
-        return None
+        return ()
     entries = catalog.latest(
         source=KRX_DAILY_MARKET_SOURCE,
         natural_keys={grant.session.isoformat() for grant in grants},
     )
     active = [grant for grant in grants if not _krx_resolved(entries.get(grant.session.isoformat()))]
+    return tuple(sorted(active, key=lambda item: item.session))
+
+
+def load_active_grant(*, state_root: Path, catalog: ReceiptCatalog) -> BrokerGrant | None:
+    """Return the one grant whose session has no SUCCESS KRX daily-market receipt, or None."""
+    active = load_active_grants(state_root=state_root, catalog=catalog)
+    if not active:
+        return None
     if len(active) > 1:
         raise PITDataError("multiple unresolved broker grants")
-    return active[0] if active else None
+    return active[0]
+
+
+def active_grant_chain(
+    *, state_root: Path, catalog: ReceiptCatalog, policy: BrokerSealPolicy | None, today: date
+) -> tuple[BrokerGrant, ...]:
+    """Resolve active grants: full sorted chain in broker-primary mode, strict single-grant before cutover."""
+    from src.data.broker_seal_eligibility import is_broker_primary
+
+    if policy is not None and is_broker_primary(policy, today):
+        return load_active_grants(state_root=state_root, catalog=catalog)
+    grant = load_active_grant(state_root=state_root, catalog=catalog)
+    return (grant,) if grant is not None else ()
 
 
 def broker_series_prices(catalog: ReceiptCatalog, *, grant: BrokerGrant) -> Mapping[str, Mapping[str, Any]]:

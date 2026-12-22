@@ -216,3 +216,103 @@ def test_broker_series_prices_fail_closed(tmp_path: Path, raw: bytes, mutate: st
         (tmp_path / "bronze" / "pages" / "series.json").write_bytes(b"{}")
     with pytest.raises(PITDataError, match=message):
         broker_series_prices(_catalog(tmp_path), grant=grant)
+
+
+def test_load_active_grants_returns_sorted_unresolved_chain(tmp_path: Path) -> None:
+    from src.data.broker_grant import BrokerGrant, load_active_grant, load_active_grants, write_broker_grant
+
+    d1, d2, d3 = date(2026, 3, 4), date(2026, 3, 5), date(2026, 3, 6)
+    g1 = BrokerGrant(d1, "p1.parquet", "h1", "s1", date(2026, 3, 3), "2026-03-04T08:40:00+09:00")
+    g2 = BrokerGrant(d2, "p2.parquet", "h2", "s2", d1, "2026-03-05T08:40:00+09:00")
+    g3 = BrokerGrant(d3, "p3.parquet", "h3", "s3", d2, "2026-03-06T08:40:00+09:00")
+    state = tmp_path / "state"
+    for g in (g3, g1, g2):
+        write_broker_grant(g, state_root=state)
+    payload = tmp_path / "bronze" / "pages" / "krx.json"
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    raw = b"{}"
+    payload.write_bytes(raw)
+    seed_receipts(
+        _catalog(tmp_path),
+        [
+            ReceiptIndexEntry(
+                source="krx_daily_market",
+                natural_key=d1.isoformat(),
+                as_of=d1,
+                fiscal_period=None,
+                status=EvidenceStatus.SUCCESS,
+                content_hash=hashlib.sha256(raw).hexdigest(),
+                retrieved_at=datetime(2026, 3, 4, tzinfo=UTC),
+                payload_path=payload,
+            )
+        ],
+    )
+    chain = load_active_grants(state_root=state, catalog=_catalog(tmp_path))
+    assert tuple(g.session for g in chain) == (d2, d3)
+    with pytest.raises(PITDataError, match="multiple unresolved broker grants"):
+        load_active_grant(state_root=state, catalog=_catalog(tmp_path))
+
+
+def test_with_grants_input_matches_single_grant_and_policy_date_gate() -> None:
+    from decimal import Decimal
+
+    from src.data.broker_grant import with_grant_input, with_grants_input
+    from src.data.broker_seal_eligibility import BrokerSealPolicy, is_broker_primary
+
+    g = _grant()
+    assert with_grants_input({"x": "1"}, ()) == {"x": "1"}
+    assert with_grants_input({"x": "1"}, (g,)) == with_grant_input({"x": "1"}, g)
+    multi = with_grants_input({"x": "1"}, (g, _grant(session=date(2026, 3, 7), panel_sha256="c" * 64)))
+    assert "broker_grant" in multi
+    assert multi != with_grant_input({"x": "1"}, g)
+
+    policy = BrokerSealPolicy(
+        index_codes={"코스피 200": "3001"},
+        series_etfs=("114800",),
+        base_eq_min=1.0,
+        close_eq_min=0.995,
+        ohlc_eq_min=0.995,
+        volume_eq_min=0.99,
+        value_rel_p99_max=0.01,
+        index_abs_diff_max=0.005,
+        index_scale=Decimal("1"),
+        min_evidence_sessions=1,
+        min_tradable_share=0.99,
+        broker_primary_from=date(2027, 1, 15),
+    )
+    assert is_broker_primary(policy, date(2027, 1, 14)) is False
+    assert is_broker_primary(policy, date(2027, 1, 15)) is True
+    assert is_broker_primary(policy.model_copy(update={"broker_primary_from": None}), date(2027, 2, 1)) is False
+
+
+def test_active_grant_chain_and_legacy_single_wrappers(tmp_path: Path) -> None:
+    from decimal import Decimal
+
+    from src.data.broker_grant import BrokerGrant, active_grant_chain, write_broker_grant
+    from src.data.broker_seal_eligibility import BrokerSealPolicy
+    from src.data.ordinary_universe import broker_carried_session, with_broker_session
+
+    d1, d2 = date(2026, 3, 4), date(2026, 3, 5)
+    g1 = BrokerGrant(d1, "p1.parquet", "h1", "s1", date(2026, 3, 3), "2026-03-04T08:40:00+09:00")
+    g2 = BrokerGrant(d2, "p2.parquet", "h2", "s2", d1, "2026-03-05T08:40:00+09:00")
+    state = tmp_path / "state"
+    write_broker_grant(g1, state_root=state)
+    write_broker_grant(g2, state_root=state)
+    primary_policy = BrokerSealPolicy(
+        index_codes={"코스피 200": "3001"},
+        series_etfs=("114800",),
+        base_eq_min=1.0,
+        close_eq_min=0.995,
+        ohlc_eq_min=0.995,
+        volume_eq_min=0.99,
+        value_rel_p99_max=0.01,
+        index_abs_diff_max=0.005,
+        index_scale=Decimal("1"),
+        min_evidence_sessions=1,
+        min_tradable_share=0.99,
+        broker_primary_from=date(2027, 1, 15),
+    )
+    chain = active_grant_chain(state_root=state, catalog=_catalog(tmp_path), policy=primary_policy, today=date(2027, 1, 15))
+    assert tuple(g.session for g in chain) == (d1, d2)
+    assert with_broker_session((d1,), g2) == (d1, d2)
+    assert broker_carried_session(_catalog(tmp_path), sessions=(d1, d2), broker_grant=g2) == d2

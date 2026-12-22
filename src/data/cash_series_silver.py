@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -22,8 +23,8 @@ from src.data.broker_grant import (
     broker_price,
     broker_series_prices,
     broker_whole_int,
-    fallback_session,
-    with_grant_input,
+    fallback_sessions,
+    with_grants_input,
 )
 from src.data.datasets import (
     DatasetIdentity,
@@ -159,6 +160,7 @@ def materialize_cash_series_silver(
     config: CashSeriesConfig,
     universe_dataset_id: str | None = None,
     broker_grant: BrokerGrant | None = None,
+    broker_grants: Sequence[BrokerGrant] = (),
 ) -> CashSeriesResult:
     """Publish Silver kind ``cash_series``: one row per certified session ≥ ``collection_start``.
 
@@ -177,9 +179,14 @@ def materialize_cash_series_silver(
         source=KRX_CASH_SERIES_SOURCE,
         natural_keys={session.isoformat() for session in sessions},
     )
-    broker_session = fallback_session(broker_grant, calendar=sessions, entries=entries)
+    grants = (
+        tuple(sorted(broker_grants, key=lambda item: item.session))
+        if broker_grants
+        else ((broker_grant,) if broker_grant is not None else ())
+    )
+    broker_by_session = fallback_sessions(grants, calendar=sessions, entries=entries)
     for session in sessions:
-        if session == broker_session:
+        if session in broker_by_session:
             continue
         entry = entries.get(session.isoformat())
         if entry is None or entry.status is not EvidenceStatus.SUCCESS:
@@ -188,22 +195,24 @@ def materialize_cash_series_silver(
             raise PITDataError(f"KRX cash series catalog date conflicts for {session}")
 
     source_hashes = [
-        broker_grant.series_content_hash
-        if broker_grant is not None and session == broker_session
+        broker_by_session[session].series_content_hash
+        if session in broker_by_session
         else entries[session.isoformat()].content_hash
         for session in sessions
     ]
-    prices = broker_series_prices(catalog, grant=broker_grant) if broker_grant is not None and broker_session is not None else {}
+    prices_by_session = {
+        day: broker_series_prices(catalog, grant=grant) for day, grant in broker_by_session.items()
+    }
     identity = DatasetIdentity(
         kind="cash_series",
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs=with_grant_input(
+        inputs=with_grants_input(
             {
                 "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
                 "bronze_cash": resolve_bronze_digest(None, source_hashes, label="cash-series Bronze source"),
             },
-            broker_grant,
+            grants,
         ),
         params={
             "collection_start": config.collection_start.isoformat(),
@@ -215,9 +224,12 @@ def materialize_cash_series_silver(
     partition_details: list[dict[str, object]] = []
     rows: list[dict[str, Any]] = []
     for position, session in enumerate(sessions, start=1):
-        if broker_grant is not None and session == broker_session:
-            cash_close = broker_whole_int(broker_price(prices, config.ticker, session=session), session=session)
-            source_hash = broker_grant.series_content_hash
+        session_grant = broker_by_session.get(session)
+        if session_grant is not None:
+            cash_close = broker_whole_int(
+                broker_price(prices_by_session[session], config.ticker, session=session), session=session
+            )
+            source_hash = session_grant.series_content_hash
         else:
             entry = entries[session.isoformat()]
             source_hash = entry.content_hash

@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -24,8 +24,8 @@ from src.data.broker_grant import (
     broker_price,
     broker_series_prices,
     broker_whole_int,
-    fallback_session,
-    with_grant_input,
+    fallback_sessions,
+    with_grants_input,
 )
 from src.data.broker_seal_eligibility import BrokerSealPolicy
 from src.data.datasets import (
@@ -203,6 +203,7 @@ def materialize_hedge_series_silver(
     config: HedgeSeriesConfig,
     universe_dataset_id: str | None = None,
     broker_grant: BrokerGrant | None = None,
+    broker_grants: Sequence[BrokerGrant] = (),
     broker_policy: BrokerSealPolicy | None = None,
 ) -> HedgeSeriesResult:
     """Normalize one hash-verified KRX hedge page per certified session ≥ ``config.collection_start``
@@ -230,11 +231,16 @@ def materialize_hedge_series_silver(
         source=config.source,
         natural_keys={session.isoformat() for session in sessions},
     )
-    broker_session = fallback_session(broker_grant, calendar=sessions, entries=entries)
-    if broker_session is not None and broker_policy is None:
+    grants = (
+        tuple(sorted(broker_grants, key=lambda item: item.session))
+        if broker_grants
+        else ((broker_grant,) if broker_grant is not None else ())
+    )
+    broker_by_session = fallback_sessions(grants, calendar=sessions, entries=entries)
+    if broker_by_session and broker_policy is None:
         raise PITDataError("broker grant for the hedge series requires the broker seal policy")
     for session in sessions:
-        if session == broker_session:
+        if session in broker_by_session:
             continue
         entry = entries.get(session.isoformat())
         if entry is None or entry.status is not EvidenceStatus.SUCCESS:
@@ -243,12 +249,14 @@ def materialize_hedge_series_silver(
             raise PITDataError(f"KRX hedge series catalog date conflicts for {session}")
 
     source_hashes = [
-        broker_grant.series_content_hash
-        if broker_grant is not None and session == broker_session
+        broker_by_session[session].series_content_hash
+        if session in broker_by_session
         else entries[session.isoformat()].content_hash
         for session in sessions
     ]
-    prices = broker_series_prices(catalog, grant=broker_grant) if broker_grant is not None and broker_session is not None else {}
+    prices_by_session = {
+        day: broker_series_prices(catalog, grant=grant) for day, grant in broker_by_session.items()
+    }
     params: dict[str, str] = {
         "collection_start": config.collection_start.isoformat(),
         "index_name": config.index_name,
@@ -264,12 +272,12 @@ def materialize_hedge_series_silver(
         kind=dataset_kind,
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs=with_grant_input(
+        inputs=with_grants_input(
             {
                 "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
                 "bronze_hedge": resolve_bronze_digest(None, source_hashes, label="hedge-series Bronze source"),
             },
-            broker_grant,
+            grants,
         ),
         params=params,
     )
@@ -278,12 +286,13 @@ def materialize_hedge_series_silver(
     listing_session: date | None = None
     rows: list[dict[str, Any]] = []
     for position, session in enumerate(sessions, start=1):
-        if session == broker_session and broker_grant is not None and broker_policy is not None:
+        session_grant = broker_by_session.get(session)
+        if session_grant is not None and broker_policy is not None:
             index_level, broker_inverse = _broker_index_and_inverse(
-                prices=prices, session=session, config=config, policy=broker_policy
+                prices=prices_by_session[session], session=session, config=config, policy=broker_policy
             )
             inverse_close: int | None = None if broker_inverse is None else broker_whole_int(broker_inverse, session=session)
-            source_hash = broker_grant.series_content_hash
+            source_hash = session_grant.series_content_hash
             if inverse_close is not None and listing_session is None:
                 listing_session = session
             elif inverse_close is None and listing_session is not None:

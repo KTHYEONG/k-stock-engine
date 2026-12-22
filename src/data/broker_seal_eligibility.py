@@ -27,6 +27,7 @@ __all__ = [
     "SealEligibility",
     "compare_series_session",
     "evaluate_seal_eligibility",
+    "is_broker_primary",
     "load_broker_seal_policy",
     "write_series_compare",
 ]
@@ -53,6 +54,13 @@ class BrokerSealPolicy(BaseModel):
     index_scale: Decimal
     min_evidence_sessions: int = Field(ge=1)
     min_tradable_share: float = Field(ge=0.0, le=1.0)
+    broker_primary_from: date | None = None
+    max_eligibility_age_days: int = Field(default=4, ge=1)
+
+
+def is_broker_primary(policy: BrokerSealPolicy, today: date) -> bool:
+    """Return True when ``today`` is on or after the typed ``broker_primary_from`` cutover date."""
+    return policy.broker_primary_from is not None and today >= policy.broker_primary_from
 
 
 def load_broker_seal_policy(path: Path) -> BrokerSealPolicy:

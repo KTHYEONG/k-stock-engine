@@ -4310,6 +4310,79 @@ def test_catchup_missing_previous_ls_master_is_reconcile_error(tmp_path: Path, m
     assert "broker_reconciled" not in metrics
 
 
+def test_broker_seal_check_broker_primary_allows_consecutive_and_frozen_eligibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.data import broker_seal_eligibility as seal
+    from src.data.broker_grant import BrokerGrant, write_broker_grant
+    from src.data.evidence_sources import KRX_DAILY_MARKET_SOURCE
+
+    env = _broker_env(tmp_path, monkeypatch)
+    broker_seal_toml = tmp_path / "broker_seal_primary.toml"
+    broker_seal_toml.write_text(
+        Path("config/data/broker_seal.toml").read_text(encoding="utf-8").replace("2027-01-15", "2026-10-01"),
+        encoding="utf-8",
+    )
+    primary_policy = seal.load_broker_seal_policy(broker_seal_toml)
+    monkeypatch.setattr(seal, "load_broker_seal_policy", lambda _path: primary_policy)
+    _write_eligibility(
+        env.state,
+        eligible=True,
+        evaluated=(BROKER_NOW - timedelta(days=20)).isoformat(),
+    )
+    write_broker_grant(
+        BrokerGrant(BROKER_PREVIOUS, "prior.parquet", "ph", "ps", date(2026, 10, 5), "2026-10-06T08:40:00+09:00"),
+        state_root=env.state,
+    )
+    env.entries[KRX_DAILY_MARKET_SOURCE].pop(BROKER_PREVIOUS.isoformat(), None)
+
+    check = jobs._broker_seal_check(tmp_path, today=DAY, data_session=BROKER_SESSION, now=BROKER_NOW)
+    assert check.allowed is True
+    assert check.grant is not None
+    assert check.grant.session == BROKER_SESSION
+
+    _write_eligibility(env.state, eligible=False, evaluated=(BROKER_NOW - timedelta(days=20)).isoformat())
+    refused = jobs._broker_seal_check(tmp_path, today=DAY, data_session=BROKER_SESSION, now=BROKER_NOW)
+    assert (refused.allowed, refused.reason) == (False, "ineligible")
+
+    # Duplicate grant for data_session itself is refused in broker-primary mode
+    _write_eligibility(env.state, eligible=True, evaluated=(BROKER_NOW - timedelta(days=20)).isoformat())
+    write_broker_grant(_grant_for_env(env), state_root=env.state)
+    dup = jobs._broker_seal_check(tmp_path, today=DAY, data_session=BROKER_SESSION, now=BROKER_NOW)
+    assert (dup.allowed, dup.reason) == (False, "consecutive_broker_session")
+
+    # Unreadable grant fails closed in broker-primary mode
+    (env.state / "broker_shadow" / "grants" / f"session={BROKER_SESSION.isoformat()}.json").write_text("{bad", encoding="utf-8")
+    bad = jobs._broker_seal_check(tmp_path, today=DAY, data_session=BROKER_SESSION, now=BROKER_NOW)
+    assert (bad.allowed, bad.reason) == (False, "consecutive_broker_session")
+
+
+def test_silver_lag_session_broker_primary_skips_dead_krx_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.data import broker_seal_eligibility as seal
+    from src.data.broker_grant import write_broker_grant
+
+    env = _broker_env(tmp_path, monkeypatch)
+    write_broker_grant(_grant_for_env(env), state_root=env.state)
+    broker_seal_toml = tmp_path / "broker_seal_primary.toml"
+    broker_seal_toml.write_text(
+        Path("config/data/broker_seal.toml").read_text(encoding="utf-8").replace("2027-01-15", "2026-10-01"),
+        encoding="utf-8",
+    )
+    primary_policy = seal.load_broker_seal_policy(broker_seal_toml)
+    monkeypatch.setattr(seal, "load_broker_seal_policy", lambda _path: primary_policy)
+    monkeypatch.setattr("src.data.datasets.universe_sessions", lambda _root, _uid: (None, (BROKER_SESSION,)))
+    assert jobs._silver_lag_session(tmp_path, DAY) is None
+    assert jobs._active_broker_grant(tmp_path) == _grant_for_env(env)
+
+    def _boom(_path: Path):
+        raise ValueError("broken policy")
+
+    monkeypatch.setattr(seal, "load_broker_seal_policy", _boom)
+    assert jobs._load_broker_seal_policy_safe() is None
+
+
 def test_seal_from_broker_records_grant_conflict_as_degraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.data.broker_grant import write_broker_grant
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
@@ -14,7 +14,7 @@ import polars as pl
 
 from src.core.pit import BronzeReceipt, EvidenceKind, PITDataError
 from src.core.time import KRX_TZ
-from src.data.broker_grant import BrokerGrant, grant_digest, with_grant_input
+from src.data.broker_grant import BrokerGrant, grant_digest, with_grants_input
 from src.data.datasets import (
     DatasetIdentity,
     DatasetLayer,
@@ -219,16 +219,24 @@ def write_ordinary_universe_silver(
     *,
     root: Path,
     broker_grant: BrokerGrant | None = None,
+    broker_grants: Sequence[BrokerGrant] = (),
     carried_session: date | None = None,
+    carried_sessions: Collection[date] = (),
 ) -> Path:
     """Publish ordered ordinary-universe snapshots through the dataset contract.
 
-    A carried session (broker-grant universe) is kept out of the Bronze digest and identified by the grant key.
+    Carried sessions (broker-grant universe) are kept out of the Bronze digest and identified by the grant key.
     """
 
     ordered = tuple(snapshots)
     if not ordered:
         raise PITDataError("ordinary universe requires dated snapshots")
+    grants = (
+        tuple(sorted(broker_grants, key=lambda item: item.session))
+        if broker_grants
+        else ((broker_grant,) if broker_grant is not None else ())
+    )
+    excluded = frozenset(carried_sessions) | ({carried_session} if carried_session is not None else frozenset())
     partitions: dict[str, pl.DataFrame] = {}
     details: list[dict[str, object]] = []
     source_hashes: list[str] = []
@@ -237,7 +245,7 @@ def write_ordinary_universe_silver(
         if previous_day is not None and snapshot.session <= previous_day:
             raise PITDataError("ordinary universe requires unique ascending dates")
         previous_day = snapshot.session
-        if snapshot.session != carried_session:
+        if snapshot.session not in excluded:
             source_hashes.append(snapshot.source_hash)
         relative_path = f"session={snapshot.session.isoformat()}/part.parquet"
         partitions[relative_path] = snapshot.rows.sort(["session", "instrument_id"])
@@ -253,7 +261,7 @@ def write_ordinary_universe_silver(
         kind="ordinary_universe",
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs=with_grant_input({"bronze_master": dataset_digest(source_hashes)}, broker_grant),
+        inputs=with_grants_input({"bronze_master": dataset_digest(source_hashes)}, grants),
         params={
             "calendar_digest": hashlib.sha256(
                 "\n".join(snapshot.session.isoformat() for snapshot in ordered).encode("utf-8")
@@ -295,9 +303,14 @@ def catalog_master_sessions(catalog: ReceiptCatalog) -> tuple[date, ...]:
 
 def with_broker_session(sessions: Iterable[date], broker_grant: BrokerGrant | None) -> tuple[date, ...]:
     """Requested calendar with the grant session added when it is absent."""
+    return with_broker_sessions(sessions, (broker_grant,) if broker_grant is not None else ())
+
+
+def with_broker_sessions(sessions: Iterable[date], broker_grants: Sequence[BrokerGrant]) -> tuple[date, ...]:
+    """Requested calendar with every grant session added when absent."""
     calendar = set(sessions)
-    if broker_grant is not None:
-        calendar.add(broker_grant.session)
+    for grant in broker_grants:
+        calendar.add(grant.session)
     return tuple(sorted(calendar))
 
 
@@ -305,17 +318,35 @@ def broker_carried_session(
     catalog: ReceiptCatalog, *, sessions: Iterable[date], broker_grant: BrokerGrant | None
 ) -> date | None:
     """The grant session when it has no KRX security-master receipt, so its universe is carried forward."""
-    if broker_grant is None:
-        return None
+    carried = broker_carried_sessions(
+        catalog, sessions=sessions, broker_grants=(broker_grant,) if broker_grant is not None else ()
+    )
+    return carried[0] if carried else None
+
+
+def broker_carried_sessions(
+    catalog: ReceiptCatalog, *, sessions: Iterable[date], broker_grants: Sequence[BrokerGrant]
+) -> tuple[date, ...]:
+    """Sorted grant sessions lacking a SUCCESS KRX security-master receipt."""
+    if not broker_grants:
+        return ()
     requested = tuple(sessions)
-    if broker_grant.session not in requested:
-        raise PITDataError("broker grant session is outside the universe calendar")
-    entry = catalog.latest(
-        source=KRX_SECURITY_MASTER_SOURCE, natural_keys={broker_grant.session.isoformat()}
-    ).get(broker_grant.session.isoformat())
-    if entry is not None and entry.status is EvidenceStatus.SUCCESS:
-        return None
-    return broker_grant.session
+    for grant in broker_grants:
+        if grant.session not in requested:
+            raise PITDataError("broker grant session is outside the universe calendar")
+    entries = catalog.latest(
+        source=KRX_SECURITY_MASTER_SOURCE,
+        natural_keys={grant.session.isoformat() for grant in broker_grants},
+    )
+    carried = [
+        grant.session
+        for grant in sorted(broker_grants, key=lambda item: item.session)
+        if not (
+            (entry := entries.get(grant.session.isoformat())) is not None
+            and entry.status is EvidenceStatus.SUCCESS
+        )
+    ]
+    return tuple(sorted(set(carried)))
 
 
 def _broker_master_tickers(
@@ -374,16 +405,23 @@ def materialize_ordinary_universe_from_catalog(
     silver_root: Path,
     reuse_from: Path | None = None,
     broker_grant: BrokerGrant | None = None,
+    broker_grants: Sequence[BrokerGrant] = (),
     broker_market_names: Collection[str] = (),
 ) -> Path:
     """Publish the ordinary-universe Silver; unchanged sessions may be copied from the dataset at reuse_from.
 
-    With a broker grant whose session has no security-master receipt, that session is carried from the grant's
-    prior session restricted to the DB master tickers; new listings are therefore excluded for that session.
+    Each carried broker-grant session without a security-master receipt carries forward from its prior snapshot
+    (KRX or earlier carried broker snapshot) restricted to the DB master tickers, dropping delistings daily.
     """
     requested = tuple(sessions)
-    carried = broker_carried_session(catalog, sessions=requested, broker_grant=broker_grant)
-    master_sessions = tuple(session for session in requested if session != carried)
+    grants = (
+        tuple(sorted(broker_grants, key=lambda item: item.session))
+        if broker_grants
+        else ((broker_grant,) if broker_grant is not None else ())
+    )
+    carried = broker_carried_sessions(catalog, sessions=requested, broker_grants=grants)
+    carried_set = frozenset(carried)
+    master_sessions = tuple(session for session in requested if session not in carried_set)
     receipts = catalog_master_receipts(catalog, sessions=master_sessions)
     by_session = dict(zip(sorted(set(master_sessions)), receipts, strict=True))
     current = {session: receipt.content_hash for session, receipt in by_session.items()}
@@ -395,15 +433,20 @@ def materialize_ordinary_universe_from_catalog(
             ordered.append(OrdinaryUniverseSnapshot(session, current[session], frame))
         else:
             ordered.append(ordinary_universe_snapshot(by_session[session]))
-    if broker_grant is not None and carried is not None:
-        prior = next((snapshot for snapshot in ordered if snapshot.session == broker_grant.universe_carry_from), None)
+    by_day: dict[date, OrdinaryUniverseSnapshot] = {snapshot.session: snapshot for snapshot in ordered}
+    grant_by_day = {grant.session: grant for grant in grants}
+    for carried_day in carried:
+        grant = grant_by_day[carried_day]
+        prior = by_day.get(grant.universe_carry_from)
         if prior is None:
-            raise PITDataError(f"broker grant carry-from session has no security_master snapshot for {carried}")
-        tickers = _broker_master_tickers(catalog, session=broker_grant.session, market_names=broker_market_names)
-        ordered.append(_carried_snapshot(prior, broker_grant=broker_grant, tickers=tickers))
-        ordered.sort(key=lambda snapshot: snapshot.session)
+            raise PITDataError(f"broker grant carry-from session has no security_master snapshot for {carried_day}")
+        tickers = _broker_master_tickers(catalog, session=grant.session, market_names=broker_market_names)
+        snap = _carried_snapshot(prior, broker_grant=grant, tickers=tickers)
+        by_day[carried_day] = snap
+        ordered.append(snap)
+    ordered.sort(key=lambda snapshot: snapshot.session)
     return write_ordinary_universe_silver(
-        ordered, root=silver_root, broker_grant=broker_grant, carried_session=carried
+        ordered, root=silver_root, broker_grants=grants, carried_sessions=carried
     )
 
 

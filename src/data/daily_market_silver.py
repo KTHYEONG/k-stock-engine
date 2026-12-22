@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -16,7 +17,7 @@ import polars as pl
 
 from src.core.pit import PITDataError
 from src.core.time import KRX_TZ
-from src.data.broker_grant import BrokerGrant, fallback_session, with_grant_input
+from src.data.broker_grant import BrokerGrant, fallback_sessions, with_grants_input
 from src.data.datasets import (
     DatasetIdentity,
     DatasetLayer,
@@ -283,6 +284,7 @@ def materialize_daily_market_silver(
     bronze_daily_digest: str | None = None,
     reuse_from: Path | None = None,
     broker_grant: BrokerGrant | None = None,
+    broker_grants: Sequence[BrokerGrant] = (),
 ) -> DailyMarketSilverResult:
     """Publish the daily-market Silver; unchanged sessions may be copied from the dataset at reuse_from."""
 
@@ -300,9 +302,14 @@ def materialize_daily_market_silver(
         source="krx_daily_market",
         natural_keys={session.isoformat() for session in calendar},
     )
-    broker_session = fallback_session(broker_grant, calendar=calendar, entries=entries)
+    grants = (
+        tuple(sorted(broker_grants, key=lambda item: item.session))
+        if broker_grants
+        else ((broker_grant,) if broker_grant is not None else ())
+    )
+    broker_by_session = fallback_sessions(grants, calendar=calendar, entries=entries)
     for session in calendar:
-        if session == broker_session:
+        if session in broker_by_session:
             continue
         entry = entries.get(session.isoformat())
         if entry is None or entry.status is not EvidenceStatus.SUCCESS:
@@ -311,8 +318,8 @@ def materialize_daily_market_silver(
             raise PITDataError(f"KRX daily market catalog date conflicts for {session}")
 
     source_hashes = [
-        broker_grant.panel_sha256
-        if broker_grant is not None and session == broker_session
+        broker_by_session[session].panel_sha256
+        if session in broker_by_session
         else entries[session.isoformat()].content_hash
         for session in calendar
     ]
@@ -320,7 +327,7 @@ def materialize_daily_market_silver(
         kind="daily_market",
         layer=DatasetLayer.SILVER,
         policy_version=REVISION,
-        inputs=with_grant_input(
+        inputs=with_grants_input(
             {
                 "universe": dataset_reference(universe_dataset_id, kind="ordinary_universe"),
                 "bronze_daily": resolve_bronze_digest(
@@ -329,7 +336,7 @@ def materialize_daily_market_silver(
                     label="daily-market Bronze source",
                 ),
             },
-            broker_grant,
+            grants,
         ),
         params={
             "available_time": policy.available_time.isoformat(),
@@ -346,22 +353,23 @@ def materialize_daily_market_silver(
     current_hashes = {
         session.isoformat(): entries[session.isoformat()].content_hash
         for session in calendar
-        if session != broker_session
+        if session not in broker_by_session
     }
     reusable = _reusable_daily_frames(
         reuse_from, current_hashes, universe_shas, dict(identity.params)
     )
     previous_closes: dict[str, int] = {}
     for position, session in enumerate(calendar, start=1):
-        is_broker = session == broker_session
+        session_grant = broker_by_session.get(session)
+        is_broker = session_grant is not None
         cached = None if is_broker else reusable.get(session)
         source_hash = (
-            broker_grant.panel_sha256
-            if broker_grant is not None and is_broker
+            session_grant.panel_sha256
+            if session_grant is not None
             else entries[session.isoformat()].content_hash
         )
-        if broker_grant is not None and is_broker:
-            frame = _broker_panel_frame(broker_grant, session)
+        if session_grant is not None:
+            frame = _broker_panel_frame(session_grant, session)
         elif cached is not None:
             frame = cached
         else:

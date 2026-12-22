@@ -267,9 +267,20 @@ def _data_session_present(data_root: Path, session: date) -> bool:
     return False
 
 
+def _load_broker_seal_policy_safe() -> BrokerSealPolicy | None:
+    from src.config import load_runtime_config
+    from src.data.broker_seal_eligibility import load_broker_seal_policy
+
+    try:
+        return load_broker_seal_policy(load_runtime_config().broker_seal)
+    except (OSError, ValueError):
+        return None
+
+
 def _active_broker_grant(data_root: Path) -> BrokerGrant | None:
     """The unresolved broker grant (a KRX-absent session sealed from broker evidence); never raises."""
-    from src.data.broker_grant import GRANT_DIR, load_active_grant
+    from src.data.broker_grant import GRANT_DIR, load_active_grant, load_active_grants
+    from src.data.broker_seal_eligibility import is_broker_primary
     from src.data.receipt_catalog import ReceiptCatalog
     from src.data.runtime import resolve_data_runtime
 
@@ -278,20 +289,29 @@ def _active_broker_grant(data_root: Path) -> BrokerGrant | None:
         state_root = runtime.workspace.state_root
         if not (Path(state_root) / GRANT_DIR).is_dir():
             return None
-        return load_active_grant(state_root=state_root, catalog=ReceiptCatalog(runtime.workspace.bronze_root / "catalog"))
+        catalog = ReceiptCatalog(runtime.workspace.bronze_root / "catalog")
+        policy = _load_broker_seal_policy_safe()
+        if policy is not None and is_broker_primary(policy, datetime.now(KRX_TZ).date()):
+            grants = load_active_grants(state_root=state_root, catalog=catalog)
+            return grants[-1] if grants else None
+        return load_active_grant(state_root=state_root, catalog=catalog)
     except (PITDataError, OSError):
         return None
 
 
 def _silver_lag_session(data_root: Path, today: date) -> date | None:
-    """The lagging session (the active broker grant, else the previous session when Silver's universe ends before it); never raises."""
+    """The lagging session (the active broker grant before cutover, else the previous session when Silver's universe ends before it); never raises."""
+    from src.data.broker_seal_eligibility import is_broker_primary
     from src.data.dataset_registry import DatasetRegistry
     from src.data.datasets import universe_sessions
     from src.data.runtime import resolve_data_runtime
 
-    broker_grant = _active_broker_grant(data_root)
-    if broker_grant is not None:
-        return broker_grant.session
+    policy = _load_broker_seal_policy_safe()
+    primary = policy is not None and is_broker_primary(policy, today)
+    if not primary:
+        broker_grant = _active_broker_grant(data_root)
+        if broker_grant is not None:
+            return broker_grant.session
     try:
         runtime = resolve_data_runtime(data_root=Path(data_root))
         universe_id = DatasetRegistry(runtime.workspace.state_root).require("ordinary_universe")
@@ -1465,7 +1485,6 @@ class BrokerSealCheck:
 
 
 _REGULAR_OPEN: Final = (9, 0, 0)
-_ELIGIBILITY_MAX_AGE_DAYS: Final = 4
 
 
 def _verified_open(day: date) -> datetime:
@@ -1512,7 +1531,7 @@ def _broker_seal_check_unguarded(root: Path, *, today: date, data_session: date,
     from src.config import load_runtime_config
     from src.data import broker_daily_panel as panel
     from src.data import broker_seal_eligibility as seal
-    from src.data.broker_grant import BrokerGrant, load_active_grant
+    from src.data.broker_grant import BrokerGrant, load_active_grant, load_active_grants
     from src.data.daily_market_silver import PriceState
     from src.data.dataset_registry import DatasetRegistry
     from src.data.datasets import file_sha256
@@ -1528,6 +1547,8 @@ def _broker_seal_check_unguarded(root: Path, *, today: date, data_session: date,
 
     workspace = resolve_data_runtime(data_root=Path(root)).workspace
     state_root = workspace.state_root
+    policy = seal.load_broker_seal_policy(load_runtime_config().broker_seal)
+    primary = seal.is_broker_primary(policy, today)
     eligibility = _eligibility_document(state_root)
     if eligibility is None:
         return _refused("no_eligibility")
@@ -1538,7 +1559,7 @@ def _broker_seal_check_unguarded(root: Path, *, today: date, data_session: date,
     except ValueError:
         return _refused("stale_eligibility")
     age_days = (now.astimezone(KRX_TZ).date() - evaluated.astimezone(KRX_TZ).date()).days
-    if not 0 <= age_days <= _ELIGIBILITY_MAX_AGE_DAYS:
+    if age_days < 0 or (not primary and age_days > policy.max_eligibility_age_days):
         return _refused("stale_eligibility")
     try:
         opens_regular = _at_regular_open(_verified_open(today)) and _at_regular_open(_verified_open(data_session))
@@ -1557,18 +1578,25 @@ def _broker_seal_check_unguarded(root: Path, *, today: date, data_session: date,
     except PITDataError:
         return _refused("consecutive_broker_session")
     catalog = ReceiptCatalog(workspace.bronze_root / "catalog")
-    try:
-        active = load_active_grant(state_root=state_root, catalog=catalog)
-    except PITDataError:
-        return _refused("consecutive_broker_session")
-    before_entry = catalog.latest(source=KRX_DAILY_MARKET_SOURCE, natural_keys={before_data.isoformat()}).get(
-        before_data.isoformat()
-    )
-    if active is not None or not _success(before_entry):
-        return _refused("consecutive_broker_session")
+    if primary:
+        try:
+            active_grants = load_active_grants(state_root=state_root, catalog=catalog)
+        except PITDataError:
+            return _refused("consecutive_broker_session")
+        if any(grant.session == data_session for grant in active_grants):
+            return _refused("consecutive_broker_session")
+    else:
+        try:
+            active = load_active_grant(state_root=state_root, catalog=catalog)
+        except PITDataError:
+            return _refused("consecutive_broker_session")
+        before_entry = catalog.latest(source=KRX_DAILY_MARKET_SOURCE, natural_keys={before_data.isoformat()}).get(
+            before_data.isoformat()
+        )
+        if active is not None or not _success(before_entry):
+            return _refused("consecutive_broker_session")
 
     iso = data_session.isoformat()
-    policy = seal.load_broker_seal_policy(load_runtime_config().broker_seal)
     panel_path = Path(state_root) / panel.BROKER_PANEL_DIR / f"session={iso}" / "part.parquet"
     try:
         dataset_id = DatasetRegistry(state_root).require("daily_market")

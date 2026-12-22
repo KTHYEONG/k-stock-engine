@@ -274,40 +274,53 @@ def _published(dataset_dir: Path) -> PublishedDataset:
     return PublishedDataset(dataset_id=manifest.dataset_id, path=Path(dataset_dir), rows=manifest.rows)
 
 
-def _broker_series_inputs(ctx: RefreshContext) -> tuple[BrokerGrant | None, BrokerSealPolicy | None]:
-    """Active broker grant and, only when one exists, the broker seal policy that maps its series rows."""
+def _active_broker_grants(ctx: RefreshContext) -> tuple[BrokerGrant, ...]:
     from src.config import load_runtime_config
-    from src.data.broker_grant import load_active_grant
+    from src.core.time import KRX_TZ
+    from src.data.broker_grant import active_grant_chain
     from src.data.broker_seal_eligibility import load_broker_seal_policy
 
-    grant = load_active_grant(state_root=ctx.runtime.workspace.state_root, catalog=ctx.catalog)
-    if grant is None:
-        return None, None
-    return grant, load_broker_seal_policy(load_runtime_config().broker_seal)
+    policy = load_broker_seal_policy(load_runtime_config().broker_seal)
+    today = ctx.decision_time.astimezone(KRX_TZ).date()
+    return active_grant_chain(
+        state_root=ctx.runtime.workspace.state_root,
+        catalog=ctx.catalog,
+        policy=policy,
+        today=today,
+    )
+
+
+def _broker_series_inputs(ctx: RefreshContext) -> tuple[tuple[BrokerGrant, ...], BrokerSealPolicy | None]:
+    from src.config import load_runtime_config
+    from src.data.broker_seal_eligibility import load_broker_seal_policy
+
+    grants = _active_broker_grants(ctx)
+    if not grants:
+        return (), None
+    return grants, load_broker_seal_policy(load_runtime_config().broker_seal)
 
 
 def _build_ordinary_universe(ctx: RefreshContext, inputs: Mapping[str, str]) -> PublishedDataset:
     """Build the ordinary-share universe from catalog security-master sessions."""
     from src.config import load_runtime_config
     from src.config.providers import load_provider_policy
-    from src.data.broker_grant import load_active_grant
     from src.data.ordinary_universe import (
         catalog_master_sessions,
         materialize_ordinary_universe_from_catalog,
-        with_broker_session,
+        with_broker_sessions,
     )
 
     _ = inputs
-    grant = load_active_grant(state_root=ctx.runtime.workspace.state_root, catalog=ctx.catalog)
-    sessions = with_broker_session(catalog_master_sessions(ctx.catalog), grant)
-    market_names = load_provider_policy(load_runtime_config()).dbsec.equity_market_names if grant is not None else ()
+    grants = _active_broker_grants(ctx)
+    sessions = with_broker_sessions(catalog_master_sessions(ctx.catalog), grants)
+    market_names = load_provider_policy(load_runtime_config()).dbsec.equity_market_names if grants else ()
     current = ctx.registry.snapshot().get("ordinary_universe")
     path = materialize_ordinary_universe_from_catalog(
         catalog=ctx.catalog,
         sessions=sessions,
         silver_root=ctx.runtime.workspace.silver_root,
         reuse_from=_registered_dataset_dir(ctx, current) if current is not None else None,
-        broker_grant=grant,
+        broker_grants=grants,
         broker_market_names=market_names,
     )
     return _published(path)
@@ -315,7 +328,6 @@ def _build_ordinary_universe(ctx: RefreshContext, inputs: Mapping[str, str]) -> 
 
 def _build_daily_market(ctx: RefreshContext, inputs: Mapping[str, str]) -> PublishedDataset:
     """Build Silver daily-market bars for the resolved universe sessions."""
-    from src.data.broker_grant import load_active_grant
     from src.data.daily_market_silver import materialize_daily_market_silver
 
     current = ctx.registry.snapshot().get("daily_market")
@@ -325,7 +337,7 @@ def _build_daily_market(ctx: RefreshContext, inputs: Mapping[str, str]) -> Publi
         silver_root=ctx.runtime.workspace.silver_root,
         universe_dataset_id=inputs["ordinary_universe"],
         reuse_from=_registered_dataset_dir(ctx, current) if current is not None else None,
-        broker_grant=load_active_grant(state_root=ctx.runtime.workspace.state_root, catalog=ctx.catalog),
+        broker_grants=_active_broker_grants(ctx),
     )
     return _published(result.dataset_path)
 
@@ -335,14 +347,14 @@ def _build_hedge_series(ctx: RefreshContext, inputs: Mapping[str, str]) -> Publi
     from src.config import load_runtime_config
     from src.data.hedge_series_silver import load_hedge_series_config, materialize_hedge_series_silver
 
-    grant, broker_policy = _broker_series_inputs(ctx)
+    grants, broker_policy = _broker_series_inputs(ctx)
     result = materialize_hedge_series_silver(
         catalog=ctx.catalog,
         universe_root=ctx.runtime.workspace.silver_root,
         silver_root=ctx.runtime.workspace.silver_root,
         config=load_hedge_series_config(load_runtime_config().hedge_series),
         universe_dataset_id=inputs["ordinary_universe"],
-        broker_grant=grant,
+        broker_grants=grants,
         broker_policy=broker_policy,
     )
     return _published(result.dataset_path)
@@ -353,14 +365,14 @@ def _build_trend_series(ctx: RefreshContext, inputs: Mapping[str, str]) -> Publi
     from src.config import load_runtime_config
     from src.data.hedge_series_silver import load_hedge_series_config, materialize_hedge_series_silver
 
-    grant, broker_policy = _broker_series_inputs(ctx)
+    grants, broker_policy = _broker_series_inputs(ctx)
     result = materialize_hedge_series_silver(
         catalog=ctx.catalog,
         universe_root=ctx.runtime.workspace.silver_root,
         silver_root=ctx.runtime.workspace.silver_root,
         config=load_hedge_series_config(load_runtime_config().trend_series),
         universe_dataset_id=inputs["ordinary_universe"],
-        broker_grant=grant,
+        broker_grants=grants,
         broker_policy=broker_policy,
     )
     return _published(result.dataset_path)
@@ -369,7 +381,6 @@ def _build_trend_series(ctx: RefreshContext, inputs: Mapping[str, str]) -> Publi
 def _build_cash_series(ctx: RefreshContext, inputs: Mapping[str, str]) -> PublishedDataset:
     """Build the cash-proxy series Silver from the registered universe; returns the published dataset."""
     from src.config import load_runtime_config
-    from src.data.broker_grant import load_active_grant
     from src.data.cash_series_silver import load_cash_series_config, materialize_cash_series_silver
 
     result = materialize_cash_series_silver(
@@ -378,7 +389,7 @@ def _build_cash_series(ctx: RefreshContext, inputs: Mapping[str, str]) -> Publis
         silver_root=ctx.runtime.workspace.silver_root,
         config=load_cash_series_config(load_runtime_config().cash_series),
         universe_dataset_id=inputs["ordinary_universe"],
-        broker_grant=load_active_grant(state_root=ctx.runtime.workspace.state_root, catalog=ctx.catalog),
+        broker_grants=_active_broker_grants(ctx),
     )
     return _published(result.dataset_path)
 
@@ -641,23 +652,23 @@ def _build_calendar(ctx: RefreshContext) -> SessionCalendar:
 def _preview_ordinary_universe(ctx: RefreshContext) -> DatasetIdentity:
     """Compute the would-be universe identity from catalog Bronze digests."""
 
-    from src.data.broker_grant import load_active_grant, with_grant_input
+    from src.data.broker_grant import with_grants_input
     from src.data.datasets import DatasetLayer as _Layer
     from src.data.ordinary_universe import REVISION as ORDINARY_UNIVERSE_REVISION
     from src.data.ordinary_universe import (
-        broker_carried_session,
+        broker_carried_sessions,
         catalog_master_receipts,
         catalog_master_sessions,
-        with_broker_session,
+        with_broker_sessions,
     )
 
-    grant = load_active_grant(state_root=ctx.runtime.workspace.state_root, catalog=ctx.catalog)
-    sessions = with_broker_session(catalog_master_sessions(ctx.catalog), grant)
-    carried = broker_carried_session(ctx.catalog, sessions=sessions, broker_grant=grant)
-    receipts = catalog_master_receipts(ctx.catalog, sessions=tuple(s for s in sessions if s != carried))
+    grants = _active_broker_grants(ctx)
+    sessions = with_broker_sessions(catalog_master_sessions(ctx.catalog), grants)
+    carried = frozenset(broker_carried_sessions(ctx.catalog, sessions=sessions, broker_grants=grants))
+    receipts = catalog_master_receipts(ctx.catalog, sessions=tuple(s for s in sessions if s not in carried))
     source_hashes = [receipt.content_hash for receipt in receipts]
     inputs = {"bronze_master": dataset_digest(source_hashes)}
-    inputs = with_grant_input(inputs, grant)
+    inputs = with_grants_input(inputs, grants)
     return DatasetIdentity(
         kind="ordinary_universe",
         layer=_Layer.SILVER,
@@ -673,7 +684,7 @@ def _preview_ordinary_universe(ctx: RefreshContext) -> DatasetIdentity:
 
 def _preview_daily_market(ctx: RefreshContext) -> DatasetIdentity:
     """Compute the would-be daily-market identity from catalog Bronze digests."""
-    from src.data.broker_grant import fallback_session, load_active_grant, with_grant_input
+    from src.data.broker_grant import fallback_sessions, with_grants_input
     from src.data.daily_market_silver import REVISION as DAILY_MARKET_SILVER_REVISION
     from src.data.daily_market_silver import DailyMarketSilverPolicy
     from src.data.datasets import DatasetLayer as _Layer
@@ -685,10 +696,12 @@ def _preview_daily_market(ctx: RefreshContext) -> DatasetIdentity:
         source="krx_daily_market",
         natural_keys={session.isoformat() for session in calendar},
     )
-    grant = load_active_grant(state_root=ctx.runtime.workspace.state_root, catalog=ctx.catalog)
-    broker_session = fallback_session(grant, calendar=calendar, entries=entries)
+    grants = _active_broker_grants(ctx)
+    broker_by_session = fallback_sessions(grants, calendar=calendar, entries=entries)
     source_hashes = [
-        grant.panel_sha256 if grant is not None and session == broker_session else entries[session.isoformat()].content_hash
+        broker_by_session[session].panel_sha256
+        if session in broker_by_session
+        else entries[session.isoformat()].content_hash
         for session in calendar
     ]
     policy = DailyMarketSilverPolicy()
@@ -696,7 +709,7 @@ def _preview_daily_market(ctx: RefreshContext) -> DatasetIdentity:
         "universe": dataset_reference(universe_id, kind="ordinary_universe"),
         "bronze_daily": dataset_digest(source_hashes),
     }
-    inputs = with_grant_input(inputs, grant)
+    inputs = with_grants_input(inputs, grants)
     return DatasetIdentity(
         kind="daily_market",
         layer=_Layer.SILVER,
@@ -714,17 +727,17 @@ def _index_series_source_hashes(
     *,
     source: str,
     sessions: tuple[date, ...],
-    broker_session: date | None = None,
-    broker_hash: str = "",
+    broker_hashes: Mapping[date, str] | None = None,
 ) -> list[str]:
     """Content hashes of the certified index-series pages, failing closed on gaps."""
     from src.data.receipt_catalog import EvidenceStatus
 
     entries = ctx.catalog.latest(source=source, natural_keys={session.isoformat() for session in sessions})
+    overrides = broker_hashes or {}
     hashes: list[str] = []
     for session in sessions:
-        if session == broker_session:
-            hashes.append(broker_hash)
+        if session in overrides:
+            hashes.append(overrides[session])
             continue
         entry = entries.get(session.isoformat())
         if entry is None or entry.status is not EvidenceStatus.SUCCESS:
@@ -738,7 +751,7 @@ def _index_series_source_hashes(
 def _preview_index_series(ctx: RefreshContext, *, config_path_kind: str) -> DatasetIdentity:
     """Identity the hedge/trend materializer publishes for the current catalog state."""
     from src.config import load_runtime_config
-    from src.data.broker_grant import fallback_session, load_active_grant, with_grant_input
+    from src.data.broker_grant import fallback_sessions, with_grants_input
     from src.data.datasets import DatasetLayer as _Layer
     from src.data.datasets import dataset_digest, dataset_reference, universe_sessions
     from src.data.evidence_sources import KRX_HEDGE_SERIES_SOURCE, KRX_TREND_SERIES_SOURCE
@@ -752,15 +765,14 @@ def _preview_index_series(ctx: RefreshContext, *, config_path_kind: str) -> Data
     universe_id = ctx.registry.require("ordinary_universe")
     _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id)
     sessions = tuple(day for day in calendar if day >= config.collection_start)
-    grant = load_active_grant(state_root=ctx.runtime.workspace.state_root, catalog=ctx.catalog)
+    grants = _active_broker_grants(ctx)
     series_entries = ctx.catalog.latest(source=config.source, natural_keys={day.isoformat() for day in sessions})
-    broker_session = fallback_session(grant, calendar=sessions, entries=series_entries)
+    broker_by_session = fallback_sessions(grants, calendar=sessions, entries=series_entries)
     source_hashes = _index_series_source_hashes(
         ctx,
         source=config.source,
         sessions=sessions,
-        broker_session=broker_session,
-        broker_hash=grant.series_content_hash if grant is not None else "",
+        broker_hashes={day: grant.series_content_hash for day, grant in broker_by_session.items()},
     )
     params: dict[str, str] = {
         "collection_start": config.collection_start.isoformat(),
@@ -776,7 +788,7 @@ def _preview_index_series(ctx: RefreshContext, *, config_path_kind: str) -> Data
         "universe": dataset_reference(universe_id, kind="ordinary_universe"),
         "bronze_hedge": dataset_digest(source_hashes),
     }
-    inputs = with_grant_input(inputs, grant)
+    inputs = with_grants_input(inputs, grants)
     return DatasetIdentity(
         kind="trend_series" if config.source == KRX_TREND_SERIES_SOURCE else "hedge_series",
         layer=_Layer.SILVER,
@@ -799,7 +811,7 @@ def _preview_trend_series(ctx: RefreshContext) -> DatasetIdentity:
 def _preview_cash_series(ctx: RefreshContext) -> DatasetIdentity:
     """Identity the cash series build would publish for the current catalog and registry state."""
     from src.config import load_runtime_config
-    from src.data.broker_grant import fallback_session, load_active_grant, with_grant_input
+    from src.data.broker_grant import fallback_sessions, with_grants_input
     from src.data.cash_series_silver import REVISION as CASH_SERIES_REVISION
     from src.data.cash_series_silver import load_cash_series_config
     from src.data.datasets import DatasetLayer as _Layer
@@ -810,23 +822,22 @@ def _preview_cash_series(ctx: RefreshContext) -> DatasetIdentity:
     universe_id = ctx.registry.require("ordinary_universe")
     _, calendar = universe_sessions(ctx.runtime.workspace.silver_root, universe_id)
     sessions = tuple(day for day in calendar if day >= config.collection_start)
-    grant = load_active_grant(state_root=ctx.runtime.workspace.state_root, catalog=ctx.catalog)
+    grants = _active_broker_grants(ctx)
     series_entries = ctx.catalog.latest(
         source=KRX_CASH_SERIES_SOURCE, natural_keys={day.isoformat() for day in sessions}
     )
-    broker_session = fallback_session(grant, calendar=sessions, entries=series_entries)
+    broker_by_session = fallback_sessions(grants, calendar=sessions, entries=series_entries)
     source_hashes = _index_series_source_hashes(
         ctx,
         source=KRX_CASH_SERIES_SOURCE,
         sessions=sessions,
-        broker_session=broker_session,
-        broker_hash=grant.series_content_hash if grant is not None else "",
+        broker_hashes={day: grant.series_content_hash for day, grant in broker_by_session.items()},
     )
     inputs = {
         "universe": dataset_reference(universe_id, kind="ordinary_universe"),
         "bronze_cash": dataset_digest(source_hashes),
     }
-    inputs = with_grant_input(inputs, grant)
+    inputs = with_grants_input(inputs, grants)
     return DatasetIdentity(
         kind="cash_series",
         layer=_Layer.SILVER,
