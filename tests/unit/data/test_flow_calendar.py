@@ -15,9 +15,9 @@ from src.data.investor_flow_silver import flow_availability_frame
 from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog, ReceiptIndexEntry
 from tests.fixtures import seed_receipts
 
-CLOSED = date(2026, 7, 17)
-BEFORE = date(2026, 7, 16)
-AFTER = date(2026, 7, 20)
+CLOSED = date(2026, 7, 9)
+BEFORE = date(2026, 7, 8)
+AFTER = date(2026, 7, 10)
 
 
 def _receipt(tmp_path: Path, day: date, status: EvidenceStatus) -> ReceiptIndexEntry:
@@ -61,10 +61,10 @@ def test_guard_passes_for_realized_sessions_without_closed_day(tmp_path: Path) -
         _receipt(tmp_path, CLOSED, EvidenceStatus.EMPTY),
         _receipt(tmp_path, AFTER, EvidenceStatus.SUCCESS),
     ])
-    realized = (date(2026, 7, 15), BEFORE, AFTER)
+    realized = (date(2026, 7, 7), BEFORE, AFTER)
     _assert_realized_matches_flow_calendar(realized, catalog)
-    with pytest.raises(PITDataError, match="2026-07-17"):
-        _assert_realized_matches_flow_calendar((date(2026, 7, 15), BEFORE, CLOSED, AFTER), catalog)
+    with pytest.raises(PITDataError, match="2026-07-09"):
+        _assert_realized_matches_flow_calendar((date(2026, 7, 7), BEFORE, CLOSED, AFTER), catalog)
 
 
 def test_trailing_empty_session_is_not_treated_as_closed(tmp_path: Path) -> None:
