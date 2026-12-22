@@ -7,12 +7,30 @@ from types import MappingProxyType
 from typing import Final
 
 import exchange_calendars as xcals
+import pandas as pd
+from exchange_calendars.exchange_calendar_xkrx import XKRXExchangeCalendar
 
 from src.core.time import SessionCalendar
 
+# Full-day closures that exchange_calendars 4.13.3 still reports as sessions: 2026-07-17 (Constitution Day, a public
+# holiday again from 2026) and 2027-07-19 (its substitute holiday). Applied to every session source, builders included.
+# Remove each day once exchange_calendars ships it; the ratchet test fails when that happens.
+KRX_CLOSED_OVERRIDES: Final[frozenset[date]] = frozenset({date(2026, 7, 17), date(2027, 7, 19)})
+KSE_XKRX_NAME: Final = "XKRX_KSE"
+
+
+# exchange_calendars is untyped for mypy, so the base class is Any here.
+class _KseXKRXCalendar(XKRXExchangeCalendar):  # type: ignore[misc]
+    @classmethod
+    def precomputed_holidays(cls) -> list[pd.Timestamp]:
+        return sorted(set(super().precomputed_holidays()) | {pd.Timestamp(d) for d in KRX_CLOSED_OVERRIDES})
+
+
+xcals.register_calendar_type(KSE_XKRX_NAME, _KseXKRXCalendar, force=True)
+
 # KRX-announced session opens that exchange_calendars 4.13.2 reports as 09:00 (2026-11-19 CSAT: KRX notice,
 # regular session 10:00-16:30). Applied only where an open drives wall-clock work; dataset builders keep the
-# package calendar because its digest is part of every dataset identity.
+# package open because its digest is part of every dataset identity.
 KRX_OPEN_OVERRIDES: Final[Mapping[date, time]] = MappingProxyType({date(2026, 11, 19): time(10, 0)})
 
 
@@ -46,7 +64,7 @@ def xkrx_session_calendar(start: date | None = None, end: date | None = None) ->
         ValueError: ``start`` is after ``end``, a bound lies outside the
             calendar's supported range, or the range contains no session.
     """
-    calendar = xcals.get_calendar("XKRX")
+    calendar = xcals.get_calendar(KSE_XKRX_NAME)
     labels = list(calendar.sessions)
     first_day = labels[0].date()
     last_day = labels[-1].date()
@@ -95,5 +113,5 @@ def xkrx_calendar_through(day: date) -> SessionCalendar:
         Strictly increasing session opens in ``[2000-01-01, <day.year + 1>-12-31]``.
     """
     horizon = date(day.year + 1, 12, 31)
-    calendar = xcals.get_calendar("XKRX", start=_STABLE_CALENDAR_START.isoformat(), end=horizon.isoformat())
+    calendar = xcals.get_calendar(KSE_XKRX_NAME, start=_STABLE_CALENDAR_START.isoformat(), end=horizon.isoformat())
     return _session_opens(calendar, _STABLE_CALENDAR_START, horizon)

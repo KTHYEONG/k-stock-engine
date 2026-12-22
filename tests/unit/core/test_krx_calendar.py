@@ -81,7 +81,9 @@ def test_xkrx_calendar_through_is_stable_within_a_year_and_covers_next_year() ->
 def _per_session_reference(calendar_kwargs: dict[str, str], lo: date, hi: date) -> tuple[object, ...]:
     import exchange_calendars as xcals
 
-    calendar = xcals.get_calendar("XKRX", **calendar_kwargs)
+    from src.core.krx_calendar import KSE_XKRX_NAME
+
+    calendar = xcals.get_calendar(KSE_XKRX_NAME, **calendar_kwargs)
     opens = [
         calendar.session_open(label).to_pydatetime()
         for label in calendar.sessions
@@ -123,3 +125,108 @@ def test_empty_range_still_raises_without_session() -> None:
 
     with pytest.raises(ValueError, match=r"no XKRX session in range 2024-11-16\.\.2024-11-16"):
         xkrx_session_calendar(start=date(2024, 11, 16), end=date(2024, 11, 16))
+
+
+def _kst_dates(sessions: tuple[object, ...]) -> set[date]:
+    from src.core.time import KRX_TZ
+
+    return {moment.astimezone(KRX_TZ).date() for moment in sessions}  # type: ignore[attr-defined]
+
+
+def test_closure_override_removes_2027_07_19() -> None:
+    from datetime import date
+
+    from src.core.krx_calendar import xkrx_calendar_through
+    from src.ops.guards import trading_day
+
+    days = _kst_dates(xkrx_calendar_through(date(2027, 1, 4)).sessions)
+
+    assert date(2027, 7, 19) not in days
+    assert {date(2027, 7, 16), date(2027, 7, 20)} <= days
+    assert trading_day(date(2027, 7, 19)) is False
+
+
+def test_closure_override_removes_2026_07_17() -> None:
+    from datetime import date
+
+    from src.core.krx_calendar import xkrx_calendar_through
+    from src.ops.guards import trading_day
+
+    days = _kst_dates(xkrx_calendar_through(date(2026, 1, 2)).sessions)
+
+    assert date(2026, 7, 17) not in days
+    assert {date(2026, 7, 16), date(2026, 7, 20)} <= days
+    assert trading_day(date(2026, 7, 17)) is False
+
+
+def test_closure_override_ratchet() -> None:
+    import exchange_calendars as xcals
+
+    from src.core.krx_calendar import KRX_CLOSED_OVERRIDES
+
+    for day in sorted(KRX_CLOSED_OVERRIDES):
+        upstream = xcals.get_calendar("XKRX", start="2000-01-01", end=f"{day.year + 1}-12-31")
+        assert upstream.is_session(day), f"remove {day} from KRX_CLOSED_OVERRIDES"
+
+
+def test_upstream_2027_closures_present() -> None:
+    from datetime import date, timedelta
+
+    from src.core.krx_calendar import xkrx_calendar_through
+
+    sessions = _kst_dates(xkrx_calendar_through(date(2027, 6, 1)).sessions)
+    weekdays = [date(2027, 1, 1) + timedelta(days=i) for i in range(365)]
+    closed = {day for day in weekdays if day.weekday() < 5 and day not in sessions}
+
+    assert closed == {
+        date(2027, 1, 1),
+        date(2027, 2, 8),
+        date(2027, 2, 9),
+        date(2027, 3, 1),
+        date(2027, 5, 3),
+        date(2027, 5, 5),
+        date(2027, 5, 13),
+        date(2027, 7, 19),
+        date(2027, 8, 16),
+        date(2027, 9, 14),
+        date(2027, 9, 15),
+        date(2027, 9, 16),
+        date(2027, 10, 4),
+        date(2027, 10, 11),
+        date(2027, 12, 27),
+        date(2027, 12, 31),
+    }
+    assert date(2026, 12, 31) not in _kst_dates(xkrx_calendar_through(date(2026, 1, 2)).sessions)
+
+
+def test_first_session_2027_opens_at_ten() -> None:
+    from datetime import date
+
+    from src.core.krx_calendar import verified_session_open, xkrx_calendar_through
+    from src.core.time import KRX_TZ
+
+    (open_instant,) = [
+        moment
+        for moment in xkrx_calendar_through(date(2027, 1, 4)).sessions
+        if moment.astimezone(KRX_TZ).date() == date(2027, 1, 4)
+    ]
+
+    local = open_instant.astimezone(KRX_TZ)
+    assert (local.hour, local.minute) == (10, 0)
+    assert verified_session_open(date(2027, 1, 4), open_instant) == open_instant
+
+
+def test_explicit_horizon_reaches_following_year() -> None:
+    from datetime import date
+
+    from src.core.krx_calendar import xkrx_calendar_through
+
+    assert xkrx_calendar_through(date(2027, 6, 1)).sessions[-1].date() == date(2028, 12, 28)
+
+
+def test_previous_session_skips_closure_override() -> None:
+    from datetime import date
+
+    from src.ops.jobs import _previous_session
+
+    assert _previous_session(date(2027, 7, 20)) == date(2027, 7, 16)
