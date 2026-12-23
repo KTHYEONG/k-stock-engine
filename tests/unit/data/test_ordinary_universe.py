@@ -11,7 +11,12 @@ import pytest
 from src.core.pit import BronzeReceipt, EvidenceKind, PITDataError
 from src.core.time import KRX_TZ
 from src.data.datasets import load_manifest, verify_dataset
-from src.data.ordinary_universe import ordinary_universe_snapshot, write_ordinary_universe_silver
+from src.data.ordinary_universe import (
+    REVISION,
+    classify_krx_master_row,
+    ordinary_universe_snapshot,
+    write_ordinary_universe_silver,
+)
 from tests.fixtures import seed_receipts
 
 
@@ -55,6 +60,7 @@ def test_ordinary_universe_is_v2_and_identity_scoped_to_sessions(tmp_path: Path)
     assert first.name != second.name
     assert load_manifest(first).kind == "ordinary_universe"
     assert load_manifest(first).layer.value == "silver"
+    assert load_manifest(first).policy_version == REVISION == "krx-ordinary-equity-v2"
     assert verify_dataset(first, known_ids=lambda _dataset_id: True).passed
     frame = pl.read_parquet(first / "session=2024-01-02/part.parquet")
     assert frame["instrument_id"].to_list() == ["KRX:005930"]
@@ -490,7 +496,7 @@ def test_stale_or_foreign_prior_dataset_falls_back_to_full_rebuild(tmp_path: Pat
     )
     assert _universe_fingerprint(rebuilt) == expected
     assert load_manifest(first).kind == "ordinary_universe"
-    assert REVISION == "krx-ordinary-equity-v1"
+    assert REVISION == "krx-ordinary-equity-v2"
 
 
 def test_unreadable_prior_partition_falls_back_to_payload(tmp_path: Path, monkeypatch) -> None:
@@ -848,9 +854,9 @@ def test_existing_verdict_is_kept(tmp_path: Path) -> None:
     from src.data.receipt_catalog import ReceiptCatalog
 
     bronze = tmp_path / "bronze"
-    _publish_listing_master(bronze, DAY_A, [_krx_record("012450", "AEROSPACE")])
-    digest = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "012450", "한화에어로스페이스", "20200101")],
-                           ls_rows=_ls("012450"))
+    _publish_listing_master(bronze, DAY_A, [_krx_record("402340", "엔에이치기업인수목적32호")])
+    digest = _seed_listing(bronze, DAY_B, kis=[("KOSPI", "402340", "엔에이치합병후사명", "20200101")],
+                           ls_rows=_ls("402340"))
     result = materialize_ordinary_universe_from_catalog(
         catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
         broker_grant=_listing_grant(DAY_B, DAY_A, digest),
@@ -872,8 +878,90 @@ def test_merged_spac_is_reclassified(tmp_path: Path) -> None:
         catalog=ReceiptCatalog(bronze / "catalog"), sessions=(DAY_A, DAY_B), silver_root=tmp_path / "silver",
         broker_grant=_listing_grant(DAY_B, DAY_A, digest),
     )
+    before = pl.read_parquet(result / f"session={DAY_A.isoformat()}/part.parquet").row(0, named=True)
+    assert (before["eligible"], before["exclusion_reason"]) == (False, "spac")
     row = pl.read_parquet(result / "session=2026-03-05/part.parquet").row(0, named=True)
     assert (row["eligible"], row["exclusion_reason"]) == (True, "eligible")
+
+
+def _krx_master(ticker: str, section: str, isu_nm: str, abbrv: str, eng: str) -> dict:
+    return {
+        "ISU_SRT_CD": ticker, "ISU_CD": f"KR7{ticker}003", "ISU_NM": isu_nm, "ISU_ABBRV": abbrv,
+        "ISU_ENG_NM": eng, "SECT_TP_NM": section, "KIND_STKCERT_TP_NM": "보통주",
+        "SECUGRP_NM": "주권", "MKT_TP_NM": "KOSPI",
+    }
+
+
+@pytest.mark.parametrize(
+    ("section", "isu_nm", "abbrv", "eng"),
+    [
+        ("", "한화에어로스페이스보통주", "한화에어로스페이스", "HANWHA AEROSPACE"),
+        ("", "한국항공우주산업보통주", "한국항공우주", "KOREA AEROSPACE INDUSTRIES"),
+        ("", "LIG디펜스앤에어로스페이스보통주", "LIG디펜스앤에어로스페이스", "LIG Defense&Aerospace"),
+        ("중견기업부", "아스트", "아스트", "AeroSpace Technology of Korea, Inc."),
+        ("기술성장기업부", "이노스페이스", "이노스페이스", "INNOSPACE Co., Ltd."),
+        ("기술성장기업부", "나라스페이스테크놀로지", "나라스페이스테크놀로지", "Nara Space Technology Inc."),
+        ("기술성장기업부", "켄코아에어로스페이스", "켄코아에어로스페이스", "Kencoa Aerospace Corporation"),
+        ("기술성장기업부", "케이앤에스아이앤씨", "케이앤에스아이앤씨", "KNS Space and Defence Inc."),
+        ("관리종목(소속부없음)", "어스앤에어로스페이스", "어스앤에어로스페이스", "EARTH & AEROSPACE MANUFACTURING"),
+        ("관리종목(소속부없음)", "아인스팩씨엔에스", "아인스팩씨엔에스", "AINSFAC CNS"),
+    ],
+)
+def test_aerospace_and_space_names_are_not_spac(section: str, isu_nm: str, abbrv: str, eng: str) -> None:
+    assert classify_krx_master_row(_krx_master("100001", section, isu_nm, abbrv, eng)) == (True, "eligible")
+
+
+@pytest.mark.parametrize(
+    ("section", "isu_nm", "abbrv", "eng"),
+    [
+        ("SPAC(소속부없음)", "대신밸런스제1호기업인수목적", "대신밸런스제1호스팩",
+         "Daishin Balance 1st Special Acquisition Co., Ltd"),
+        ("SPAC(소속부없음)", "대신밸런스제5호스팩", "대신밸런스제5호스팩", "DaishinBalance No.5"),
+        ("SPAC(소속부없음)", "하나금융21호기업인수목적", "하나금융21호스팩", "Hana Financial Twenty-one SPAC"),
+        ("관리종목(소속부없음)", "케이프이에스제4호기업인수목적", "케이프이에스제4호",
+         "CAPE-ES No.4 Special Purpose Acquisition Company"),
+        ("관리종목(소속부없음)", "아이비케이에스제7호기업인수목적", "IBKS제7호스팩", "IBKS No.7 Special Acquisition Company"),
+        ("", "엔에이치기업인수목적19호보통주", "엔에이치스팩19호", "NH SPECIAL PURPOSE ACQUISITION 19 COMPANY"),
+        ("", "가나다", "", "XYZ SPAC Co., Ltd."),
+        ("", "엘에스스팩1호", "", ""),
+    ],
+)
+def test_real_spacs_are_spac_by_any_single_signal(section: str, isu_nm: str, abbrv: str, eng: str) -> None:
+    assert classify_krx_master_row(_krx_master("100002", section, isu_nm, abbrv, eng)) == (False, "spac")
+
+
+def test_spac_check_uses_no_cross_field_join() -> None:
+    assert classify_krx_master_row(_krx_master("100003", "", "", "ABC", "SPACE")) == (True, "eligible")
+
+
+def test_v1_prior_dataset_is_not_reused(tmp_path: Path) -> None:
+    import json
+    import shutil
+
+    from src.data.ordinary_universe import materialize_ordinary_universe_from_catalog
+    from src.data.receipt_catalog import ReceiptCatalog
+
+    bronze = tmp_path / "bronze"
+    days = (date(2024, 1, 2), date(2024, 1, 3))
+    for day in days:
+        _publish_master(bronze, day, retrieved_at=datetime(2024, 1, 5, tzinfo=UTC))
+    catalog = ReceiptCatalog(bronze / "catalog")
+    built = materialize_ordinary_universe_from_catalog(catalog=catalog, sessions=days, silver_root=tmp_path / "v2")
+    v1 = tmp_path / "v1" / built.name
+    v1.parent.mkdir(parents=True)
+    shutil.copytree(built, v1)
+    manifest_path = v1 / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {**json.loads(manifest_path.read_text(encoding="utf-8")), "policy_version": "krx-ordinary-equity-v1"},
+            indent=2, sort_keys=True,
+        ) + "\n",
+        encoding="utf-8",
+    )
+    rebuilt = materialize_ordinary_universe_from_catalog(
+        catalog=catalog, sessions=days, silver_root=tmp_path / "v2-rebuilt", reuse_from=v1,
+    )
+    assert _universe_fingerprint(rebuilt) == _universe_fingerprint(built)
 
 
 def test_future_listing_not_eligible(tmp_path: Path) -> None:

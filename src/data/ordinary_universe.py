@@ -35,9 +35,13 @@ from src.data.kis_listing import (
 from src.data.payload_store import read_payload
 from src.data.receipt_catalog import EvidenceStatus, ReceiptCatalog
 
-REVISION = "krx-ordinary-equity-v1"
+REVISION = "krx-ordinary-equity-v2"
 _MARKETS = frozenset({"KOSPI", "KOSDAQ"})
 _DATED_SOURCE = re.compile(r"^KRX:historical-master:(\d{4}-\d{2}-\d{2})$")
+_SPAC_TOKEN: Final = re.compile(r"(?<![A-Z0-9])SPAC(?![A-Z0-9])")
+_SPAC_ENGLISH: Final = re.compile(r"\bSPECIAL\s+(?:PURPOSE\s+)?ACQUISITION\b")
+_SPAC_KOREAN_LEGAL: Final = "기업인수목적"
+_SPAC_KOREAN_ABBREV: Final = re.compile(r"스팩(?:\d+호)?(?:보통주)?$")
 _GROUP_BY_CODE: Final = {
     "ST": "주권",
     "RT": "부동산투자회사",
@@ -79,11 +83,22 @@ def classify_krx_master_row(record: dict[str, Any]) -> tuple[bool, str]:
         return False, "unknown_market"
     if market not in _MARKETS:
         return False, "excluded_market"
-    section = str(record.get("SECT_TP_NM") or "").upper()
-    names = " ".join(str(record.get(key) or "") for key in ("ISU_NM", "ISU_ABBRV", "ISU_ENG_NM")).upper()
-    if "SPAC" in section or "SPAC" in names or "스팩" in names or "기업인수목적" in names:
+    if _is_spac(record):
         return False, "spac"
     return True, "eligible"
+
+
+def _is_spac(record: Mapping[str, Any]) -> bool:
+    section = str(record.get("SECT_TP_NM") or "").strip().upper()
+    names = [str(record.get(key) or "").strip() for key in ("ISU_NM", "ISU_ABBRV")]
+    english = str(record.get("ISU_ENG_NM") or "").strip().upper()
+    if _SPAC_TOKEN.search(section):
+        return True
+    if any(_SPAC_KOREAN_LEGAL in name for name in names):
+        return True
+    if any(_SPAC_KOREAN_ABBREV.search(name) for name in names):
+        return True
+    return bool(_SPAC_TOKEN.search(english) or _SPAC_ENGLISH.search(english))
 
 
 def _snapshot_date(payload: dict[str, Any]) -> date:

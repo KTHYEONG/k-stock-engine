@@ -47,7 +47,7 @@ _FROZEN: tuple[tuple[object, str, object], ...] = (
     (market_panel, "REVISION", "krx-market-panel-v4"),
     (market_actions, "REVISION", "market-actions-v11"),
     (cash_series_silver, "REVISION", "krx-cash-series-v1"),
-    (ordinary_universe, "REVISION", "krx-ordinary-equity-v1"),
+    (ordinary_universe, "REVISION", "krx-ordinary-equity-v2"),
     (reference_benchmarks, "REVISION", "reference-benchmarks-v1"),
     (accounts, "REVISION", "dart-fact-map-v1"),
     (document_statements, "REVISION", "dart-document-statements-v3"),
@@ -131,7 +131,7 @@ def test_dataset_identities_are_unchanged() -> None:
         inputs={"daily_market": "daily_market_0123456789abcdef"},
         params={"rules_version": market_rules.REVISION},
     )
-    assert dataset_id_for(universe) == "ordinary_universe_a5b34433e8542c70"
+    assert dataset_id_for(universe) == "ordinary_universe_a357749e0400e690"
     assert dataset_id_for(panel) == "market_panel_056b25ac22c2b31d"
 
 
